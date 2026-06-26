@@ -1,0 +1,98 @@
+{{- if .Values.litellm.enabled -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: litellm
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    {{- include "agent-platform.componentLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "data-plane") | nindent 4 }}
+spec:
+  {{- if eq .Values.flavor "ha" }}
+  replicas: {{ .Values.litellm.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  {{- else }}
+  replicas: 1
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agent-platform.componentSelectorLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "data-plane") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agent-platform.componentLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "data-plane") | nindent 8 }}
+    spec:
+      {{- if eq .Values.flavor "ha" }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "agent-platform.componentSelectorLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "data-plane") | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+      containers:
+        - name: litellm
+          image: "{{ .Values.images.litellm }}"
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          ports:
+            - name: http
+              containerPort: 4000
+          args:
+            - --config=/etc/litellm/config.yaml
+            - --port=4000
+          env:
+            - name: LITELLM_MASTER_KEY
+              valueFrom: { secretKeyRef: { name: litellm-secrets, key: master-key } }
+            - name: LITELLM_SALT_KEY
+              valueFrom: { secretKeyRef: { name: litellm-secrets, key: salt-key } }
+            - name: DATABASE_URL
+              value: postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres:5432/litellm
+            - name: LITELLM_LOG
+              value: "INFO"
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: postgres-secrets, key: username } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres-secrets, key: password } }
+          volumeMounts:
+            - name: config
+              mountPath: /etc/litellm
+              readOnly: true
+          readinessProbe:
+            httpGet: { path: /health/liveliness, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health/liveliness, port: http }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.litellm.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: litellm-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: litellm
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    {{- include "agent-platform.componentSelectorLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "data-plane") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agent-platform.componentSelectorLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "data-plane") | nindent 4 }}
+  ports:
+    - name: http
+      port: 4000
+      targetPort: http
+{{- end }}

@@ -1,0 +1,16 @@
+# External Redis — managed (ElastiCache / MemoryStore / Redis Cloud / etc.).
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: ${NAMESPACE:-agent-platform}
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/component: external
+spec:
+  type: ExternalName
+  externalName: ${REDIS_HOST}
+  ports:
+    - name: redis
+      port: ${REDIS_PORT:-6379}
+      protocol: TCP

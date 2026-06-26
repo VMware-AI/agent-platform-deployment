@@ -1,0 +1,23 @@
+# PodDisruptionBudget — keep at least N pods up during voluntary disruptions
+# (node drains, autoscaler scale-downs, etc.).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: backend
+  namespace: ${NAMESPACE:-agent-platform}
+spec:
+  minAvailable: ${PDB_BACKEND_MIN:-2}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: litellm
+  namespace: ${NAMESPACE:-agent-platform}
+spec:
+  minAvailable: ${PDB_LITELLM_MIN:-2}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: litellm

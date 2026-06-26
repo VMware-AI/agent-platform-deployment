@@ -1,0 +1,28 @@
+# Minimal LiteLLM config — the control plane (Go backend) manages the model list
+# at runtime via /model/new, so we only declare the master key + DB here. You can
+# optionally pre-seed a model below instead of pushing it from the backend.
+#
+# This file is mounted read-only into litellm containers in both docker-compose
+# flavors AND rendered into a ConfigMap for the k8s flavors. Single source of truth.
+general_settings:
+  # Required so the control plane can add models at runtime via /model/new
+  # (persisted to the DB) instead of only via config.yaml.
+  store_model_in_db: true
+
+router_settings:
+  routing_strategy: simple-shuffle
+  # In docker-compose this resolves to the redis service name.
+  # In k8s this resolves to the redis Service (standalone) or the external Redis
+  # Service (ha). If your upstream LLM doesn't need rate-limit sync, you can drop
+  # these keys — single-instance deployments don't strictly need redis.
+  redis_host: "redis"
+  redis_port: 6379
+
+litellm_settings:
+  drop_params: true   # tolerate provider param differences
+  # Prometheus callback — the prometheus sidecar scrapes :4000.
+  success_callbacks: ["prometheus"]
+  failure_callbacks: ["prometheus"]
+
+# Optional: pre-seed a model instead of pushing via the backend's UI.
+# model_list: []

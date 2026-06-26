@@ -1,0 +1,88 @@
+# Local LiteLLM gateway (data plane) for end-to-end testing with the Go control
+# plane. The backend pushes the model list via /model/new and mints virtual keys
+# via /key/generate — so this config stays minimal (master key + DB) and the real
+# gateway-integration code is what gets exercised.
+#
+# This is the `dc-standalone` flavor: control plane + litellm share a single
+# postgres (with `litellm_db` created on first boot via init-db.sh) and a single
+# redis. The shared litellm config + prometheus scrape config are bind-mounted
+# from ../../common/ (single source of truth across all 4 flavors).
+#
+# Ports are chosen to NOT clash with a native homebrew postgres (5432) or the dev
+# stack's redis (6379): litellm=4000, shared postgres=5433.
+#
+# Usage:
+#   cd docker-compose/standalone
+#   ./start.sh
+services:
+  litellm:
+    # Mirrored from litellm/litellm:v1.89.4 to quay.io/vmware-ai/litellm:v1.89.4
+    # (avoids the poisoned 1.82.7/1.82.8 releases; pin to this digest in prod).
+    image: ${LITELLM_IMAGE:-quay.io/vmware-ai/litellm:v1.89.4}
+    container_name: litellm
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "4000:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/litellm_db
+      LITELLM_LOG: "INFO"
+    volumes:
+      - ../../common/litellm-config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    restart: always
+
+  postgres:
+    image: quay.io/vmware-ai/postgres:16
+    container_name: postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agentplatform}    # litellm's db name is litellm_db
+      POSTGRES_USER: ${POSTGRES_USER:-agentplatform_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentplatform_passwd}
+    ports:
+      - "127.0.0.1:5433:5432" # 5433 host → avoid clashing with native/homebrew pg on 5432
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentplatform_user}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: always
+
+  redis:
+    image: quay.io/vmware-ai/redis:7
+    container_name: redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: always
+
+  litellm-prometheus:
+    image: quay.io/vmware-ai/prometheus:v3.5.4
+    container_name: litellm-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../../common/prometheus.yml:/etc/prometheus/prometheus.yml
+      - litellm_prom_data:/prometheus
+    restart: always
+    depends_on:
+      - litellm
+
+volumes:
+  pg_data:
+  redis_data:
+  litellm_prom_data:

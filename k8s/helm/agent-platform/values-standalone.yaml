@@ -1,0 +1,34 @@
+# k8s-standalone values overlay.
+# Loaded with:  helm install ... -f values.yaml -f values-standalone.yaml
+#
+# Self-contained flavor: postgres + redis run as StatefulSets in-cluster.
+# Single replicas. No HPA, no PDB, no ingress.
+
+postgres:
+  enabled: true
+  external:
+    enabled: false
+  statefulset:
+    replicas: 1
+    storageSize: 8Gi
+
+redis:
+  enabled: true
+  external:
+    enabled: false
+  statefulset:
+    replicas: 1
+    storageSize: 4Gi
+
+backend:
+  replicas: 1
+
+litellm:
+  replicas: 1
+
+hpa:
+  enabled: false
+podDisruptionBudget:
+  enabled: false
+ingress:
+  enabled: false

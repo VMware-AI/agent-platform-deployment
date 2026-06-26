@@ -1,0 +1,20 @@
+{{- if .Values.litellm.enabled -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-config
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    {{- include "agent-platform.componentSelectorLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "data-plane") | nindent 4 }}
+data:
+  # Populated at install time from ../../../common/litellm-config.yaml when
+  # .Values.litellm.config.inline is empty; otherwise the literal value below.
+  config.yaml: |-
+    {{- if .Values.litellm.config.inline }}
+    {{ .Values.litellm.config.inline | nindent 4 }}
+    {{- else }}
+    # placeholder — install.sh patches this from common/litellm-config.yaml
+    general_settings:
+      store_model_in_db: true
+    {{- end }}
+{{- end }}

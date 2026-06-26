@@ -1,0 +1,16 @@
+{{- if and .Values.redis.external.enabled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    {{- include "agent-platform.componentSelectorLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "cache-external") | nindent 4 }}
+spec:
+  type: ExternalName
+  externalName: {{ .Values.redis.external.host }}
+  ports:
+    - name: redis
+      port: {{ .Values.redis.external.port }}
+      protocol: TCP
+{{- end }}

@@ -1,0 +1,34 @@
+# --- secrets / local config (NEVER commit) ---
+# Anything matching these should stay on the operator's machine.
+.env
+.env.*
+!.env.example
+common/.env
+docker-compose/**/.env
+docker-compose/**/.env.*
+k8s/**/.env
+k8s/**/.env.*
+
+# --- build artifacts ---
+dist/
+*.tar
+*.tar.gz
+*.tgz
+build/
+.cache/
+
+# --- editor / OS noise ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- python / node (for any tooling we may add later) ---
+__pycache__/
+*.pyc
+node_modules/
+
+# --- helm / kustomize local overrides ---
+charts/*.tgz

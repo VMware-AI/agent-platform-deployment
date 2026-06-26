@@ -1,0 +1,81 @@
+# `dc-distribution/litellm` — data plane half of the distribution flavor.
+# This is meant to be combined with the parent docker-compose/distribution/docker-compose.yml
+# (which provides agent-postgres + agent-redis for the Go control plane).
+#
+# The shared litellm config + prometheus scrape config are bind-mounted from
+# ../../../common/ (single source of truth across all 4 flavors).
+#
+# Ports: litellm=4000, litellm-pg=5433.
+#
+# Usage:
+#   cd docker-compose/distribution/litellm
+#   ./start.sh
+services:
+  litellm:
+    image: ${LITELLM_IMAGE:-quay.io/vmware-ai/litellm:v1.89.4}
+    container_name: litellm
+    depends_on:
+      litellm-postgres:
+        condition: service_healthy
+      litellm-redis:
+        condition: service_healthy
+    ports:
+      - "4000:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
+      DATABASE_URL: postgresql://litellm_user:litellm_password@litellm-postgres:5432/litellm_db
+      LITELLM_LOG: "INFO"
+    volumes:
+      - ../../../common/litellm-config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    restart: always
+
+  litellm-postgres:
+    image: quay.io/vmware-ai/postgres:16
+    container_name: litellm-postgres
+    environment:
+      POSTGRES_DB: litellm_db
+      POSTGRES_USER: litellm_user
+      POSTGRES_PASSWORD: litellm_password
+    ports:
+      - "127.0.0.1:5433:5432" # 5433 host → avoid clashing with native/homebrew pg on 5432
+    volumes:
+      - litellm_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm_user"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: always
+
+  litellm-redis:
+    image: quay.io/vmware-ai/redis:7
+    container_name: litellm-redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - litellm_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: always
+
+  litellm-prometheus:
+    image: quay.io/vmware-ai/prometheus:v3.5.4
+    container_name: litellm-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../../../common/prometheus.yml:/etc/prometheus/prometheus.yml
+      - litellm_prom_data:/prometheus
+    restart: always
+    depends_on:
+      - litellm
+
+volumes:
+  litellm_pg_data:
+  litellm_redis_data:
+  litellm_prom_data:

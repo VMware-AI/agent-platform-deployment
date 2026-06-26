@@ -1,0 +1,26 @@
+# Local dev stack: postgres + redis. The backend itself runs via `make run`.
+services:
+  agent-postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: agentplatform_user
+      POSTGRES_PASSWORD: agentplatform_passwd
+      POSTGRES_DB: agentplatform
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - agent_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentplatform-user"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: always
+
+  agent-redis:
+    image: redis:7
+    ports:
+      - "127.0.0.1:6379:6379"
+
+volumes:
+  agent_pgdata:

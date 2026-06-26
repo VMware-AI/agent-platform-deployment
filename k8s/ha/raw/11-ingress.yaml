@@ -1,0 +1,24 @@
+# Ingress — front the whole platform at one hostname. The frontend nginx
+# already proxies /api/ and /litellm/ to the in-cluster services; the Ingress
+# just exposes the frontend Service to the public.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-platform
+  namespace: ${NAMESPACE:-agent-platform}
+  annotations:
+    # nginx ingress controller examples — adjust to your controller.
+    nginx.ingress.kubernetes.io/proxy-body-size: "16m"
+spec:
+  ingressClassName: ${INGRESS_CLASS:-nginx}
+  rules:
+    - host: ${INGRESS_HOST:-agent-platform.local}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 80

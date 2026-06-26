@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-config
+  namespace: ${NAMESPACE:-agent-platform}
+  labels:
+    app.kubernetes.io/name: litellm
+data:
+  # populated by install.sh from ../../common/litellm-config.yaml
+  config.yaml: |
+    # placeholder — replaced by install.sh
+    general_settings:
+      store_model_in_db: true

@@ -1,0 +1,53 @@
+# k8s-ha values overlay.
+# Loaded with:  helm install ... -f values.yaml -f values-ha.yaml
+#
+# High-availability flavor: backend + litellm run with multiple replicas.
+# Postgres + Redis are EXTERNAL — set postgres.external.host / redis.external.host
+# to your managed endpoints.
+#
+# All HA-only knobs (hpa, pdb, ingress) flip on here.
+
+postgres:
+  enabled: false              # don't render a StatefulSet
+  external:
+    enabled: true
+    host: REPLACE_ME          # e.g. my-pg.cluster-abc123.us-east-1.rds.amazonaws.com
+    port: 5432
+
+redis:
+  enabled: false
+  external:
+    enabled: true
+    host: REPLACE_ME          # e.g. my-redis.xxxxx.use1.cache.amazonaws.com
+    port: 6379
+
+backend:
+  replicas: 3
+
+litellm:
+  replicas: 3
+
+hpa:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations: {}
+  hosts:
+    - host: agent-platform.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+          service: backend
+        - path: /litellm
+          pathType: Prefix
+          service: litellm
+  tls: []

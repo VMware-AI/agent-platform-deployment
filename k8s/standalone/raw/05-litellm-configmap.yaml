@@ -1,0 +1,22 @@
+# Litellm runtime config — single source of truth is common/litellm-config.yaml.
+# We render it into a ConfigMap at install time so the manifest below only
+# has the file content as a placeholder. To populate this from common/:
+#
+#   kubectl -n agent-platform create configmap litellm-config \
+#     --from-file=config.yaml=../../common/litellm-config.yaml \
+#     --dry-run=client -o yaml > 05-litellm-configmap.yaml
+#
+# For offline / air-gap installs, install.sh does this on the target box.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-config
+  namespace: ${NAMESPACE:-agent-platform}
+  labels:
+    app.kubernetes.io/name: litellm
+data:
+  # populated by install.sh (or with the kubectl create above)
+  config.yaml: |
+    # placeholder — replaced by install.sh
+    general_settings:
+      store_model_in_db: true
