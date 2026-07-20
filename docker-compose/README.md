@@ -5,36 +5,35 @@ target local-dev / single-node use.
 
 | Flavor | Path | DB layout |
 |---|---|---|
-| `dc-standalone` | [standalone/](standalone/) | single shared postgres (control plane + litellm) + single redis |
-| `dc-distribution` | [distribution/](distribution/) | separate `agent-postgres` + `agent-redis` for the control plane; `litellm/` provides its own `litellm-postgres` + `litellm-redis` + prometheus |
-
-Both flavors bind-mount the same `litellm-config.yaml` and `prometheus.yml` from
-[`../../common/`](../common/) (single source of truth).
+| `dc-standalone` | [standalone/](standalone/) | single shared postgres (control plane + litellm) + single redis; UI + backend + litellm + prometheus + grafana all in one compose project |
+| `dc-distribution` | [distribution/](distribution/) | two compose projects side-by-side: parent stack (`agent-postgres` + `agent-redis`) for the control plane; litellm substack (`litellm` + `litellm-postgres` + `litellm-redis` + `litellm-prometheus`) |
 
 ## Quick start
 
 ```bash
 # dc-standalone
 cd standalone
-./start.sh          # auto-generates .env (master key) + brings it up
+./install.sh               # auto-detects source-tree vs tarball mode; brings the stack up
 
 # dc-distribution
 cd distribution
-docker compose up -d
-cd litellm
-./start.sh
+./install.sh               # same — brings up parent + litellm substack
 ```
 
-`./start.sh` is the canonical launcher: `up` / `down` / `nuke`. It also prints the
-master key + the exact env-var line to point the Go backend at the running stack.
+`./install.sh` is the canonical launcher: it generates `.env` from
+`.env.example`, fills random secrets (`LITELLM_MASTER_KEY`,
+`LITELLM_SALT_KEY`, `POSTGRES_PASSWORD`, `ADMIN_BOOTSTRAP_PASSWORD`,
+`SECRETS_ENCRYPTION_KEY`), loads images, runs `docker compose up -d`, and
+calls `./verify.sh`.
 
 ## Variables
 
 Secrets live in a per-flavor `.env` (gitignored). The full template is at
-[`../common/env.example`](../common/env.example); `start.sh` will generate one
-from `openssl rand` if missing.
+`<flavor>/.env.example`; `install.sh` calls
+[`../common/scripts/generate-secrets.sh`](../common/scripts/generate-secrets.sh)
+to generate one if missing.
 
 ## What goes here next
 
 Concrete compose files (the ones already here) are the source of truth for
-local-dev. Production moves to `../k8s/`.
+local-dev. Production moves to [`../k8s/`](../k8s/).

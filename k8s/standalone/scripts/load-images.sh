@@ -1,0 +1,1 @@
+../../../common/scripts/load-images.sh

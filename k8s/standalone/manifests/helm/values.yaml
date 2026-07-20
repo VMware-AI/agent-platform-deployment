@@ -1,0 +1,111 @@
+# Default values for agent-platform.
+# Mirrors the k8s-standalone flavor: self-contained DB, single replicas.
+# For HA (multi-replica + external DB), use values-ha.yaml instead.
+
+# -- image refs --
+images:
+  backend: quay.io/agent-platform-backend:v0.0.1-20260625
+  litellm: quay.io/vmware-ai/litellm:v1.89.4
+  postgres: quay.io/vmware-ai/postgres:16
+  redis: quay.io/vmware-ai/redis:7
+  prometheus: quay.io/vmware-ai/prometheus:v3.5.4
+
+imagePullPolicy: IfNotPresent
+
+# -- flavor gate --
+# "standalone" or "ha". Each template uses this to switch between the two
+# modes. Always set explicitly via -f values-standalone.yaml or -f values-ha.yaml.
+flavor: standalone
+
+# -- namespace --
+namespace:
+  name: agent-platform
+createNamespace: true
+
+# -- backend (control plane) --
+backend:
+  enabled: true
+  replicas: 1
+  service:
+    type: ClusterIP
+    port: 8080
+  resources:
+    requests: { cpu: "100m", memory: "256Mi" }
+    limits:   { cpu: "1000m", memory: "1Gi" }
+
+# -- litellm (data plane) --
+litellm:
+  enabled: true
+  replicas: 1
+  service:
+    type: ClusterIP
+    port: 4000
+  config:
+    # When empty, the chart will use the bundled ../../../common/litellm-config.yaml.
+    # Override here only if you have a flavor-specific config.
+    inline: ""
+  resources:
+    requests: { cpu: "100m", memory: "256Mi" }
+    limits:   { cpu: "1000m", memory: "1Gi" }
+
+# -- postgres (self-contained for standalone) --
+postgres:
+  enabled: true                # false in values-ha.yaml
+  external:
+    enabled: false             # true in values-ha.yaml
+    host: ""
+    port: 5432
+  statefulset:
+    replicas: 1
+    storageSize: 8Gi
+    storageClassName: ""
+  database: agentplatform
+  user: agentplatform_user
+  # password comes from a Secret — see secrets.postgresPassword
+
+# -- redis (self-contained for standalone) --
+redis:
+  enabled: true
+  external:
+    enabled: false
+    host: ""
+    port: 6379
+  statefulset:
+    replicas: 1
+    storageSize: 4Gi
+    storageClassName: ""
+
+# -- prometheus --
+prometheus:
+  enabled: true
+  service:
+    type: ClusterIP
+    port: 9090
+
+# -- ingress (HA only) --
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+  hosts: []
+  tls: []
+
+# -- high availability --
+hpa:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# -- secrets --
+# Real values MUST be passed at install time (helm install --set or -f secrets.yaml).
+# DO NOT commit a populated secrets.yaml.
+secrets:
+  litellmMasterKey: ""         # sk-...
+  litellmSaltKey: ""           # any long random
+  postgresPassword: ""         # required when postgres.enabled=true
+  redisPassword: ""            # optional
+  backendAdminBootstrapPassword: ""

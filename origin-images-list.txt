@@ -1,5 +1,37 @@
-# image version of 2026-06-25
-litellm/litellm:v1.89.4
-postgres:16
-redis:7
-prom/prometheus:v3.5.4
+# Canonical list of images pulled by `make package-images` and bundled into
+# images/images.tar.gz. Used for offline/air-gapped installs (no registry
+# reachability on target).
+#
+# Format: one image:tag per line; lines starting with `#` are comments.
+# `make package-images` reads this with `while read`; do not put anything
+# fancy on a line (no quoting, no shell escapes).
+#
+# Image refs are the SAME ones baked into the docker-compose / k8s manifests
+# (default values); pinning is done at the manifest level. To upgrade, bump
+# both the manifests' default AND this list.
+
+# ---- Litellm data plane ----
+# Mirrored from litellm/litellm:v1.89.4 to quay.io/vmware-ai/litellm:v1.89.4
+# (avoids the poisoned 1.82.7/1.82.8 releases; pin to digest in prod).
+quay.io/vmware-ai/litellm:v1.89.4
+
+# ---- Backend control plane ----
+# Pinned here matches the default in docker-compose/standalone/docker-compose.yml
+# and k8s/standalone/raw/01-backend-deployment.yaml.
+quay.io/vmware-ai/agent-platform-backend:latest
+
+# ---- Frontend / console ----
+# nginx + static SPA from agent-platform-console/Dockerfile. The console
+# proxies /query to BACKEND_BASE_URL.
+quay.io/vmware-ai/agent-platform-console:latest
+
+# ---- Data plane (shared by all flavors) ----
+quay.io/vmware-ai/postgres:16
+quay.io/vmware-ai/redis:7
+quay.io/vmware-ai/prometheus:v3.5.4
+
+# ---- Observability dashboard ----
+# Auto-provisioned with the offline'd LiteLLM dashboard + Prometheus
+# datasource. Refresh to a new version: deploy/sync_grafana_image.sh
+# SRC_TAG=<new> DST_TAG=<new> ./sync_grafana_image.sh (in agent-platform-backend).
+quay.io/vmware-ai/grafana:10.4.0

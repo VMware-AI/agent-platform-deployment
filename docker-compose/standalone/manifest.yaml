@@ -1,0 +1,20 @@
+# Per-flavor release manifest. Bundled into agent-platform-dc-standalone-<v>.tar.gz.
+# Read by install.sh on the target machine to locate the image bundle and
+# verify SHA256 against the images tarball.
+
+flavor: dc-standalone
+version: 0.0.0          # overwritten by Makefile (git describe)
+
+# Where to find the offline image bundle. install.sh looks for this path
+# relative to itself (../images/images.tar.gz) so the operator just needs to
+# extract both tarballs as siblings.
+images:
+  bundle: ../images/images.tar.gz
+  sha256: ""             # overwritten by Makefile after `docker save | gzip`
+
+# Per-flavor install hints. install.sh reads these for default port mappings
+# and banner output.
+install:
+  backend_port: 8080
+  console_port: 80
+  requires_secrets_encryption_key: true

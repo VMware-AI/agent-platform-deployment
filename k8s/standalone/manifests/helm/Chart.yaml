@@ -1,0 +1,24 @@
+apiVersion: v2
+name: agent-platform
+description: |
+  Agent platform — control-plane backend (Go) + litellm data-plane gateway +
+  postgres + redis + prometheus. One chart, two flavors via values files:
+  values-standalone.yaml (self-contained DB) and values-ha.yaml (external
+  managed DB).
+type: application
+version: 0.0.1
+appVersion: "v0.0.1-20260625"
+home: https://example.invalid/agent-platform
+sources:
+  - https://example.invalid/agent-platform-deployment
+keywords:
+  - agent-platform
+  - litellm
+  - control-plane
+maintainers:
+  # TODO: real maintainer info
+  - name: agent-platform-deployment authors
+icon: ""
+annotations:
+  category: AI
+  licenses: Apache-2.0

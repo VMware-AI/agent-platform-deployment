@@ -7,7 +7,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Self-contained per-flavor release tarballs**. The single monolithic
+  `agent-platform-<v>.tar.gz` has been replaced by **5 separate tarballs**:
+  - `agent-platform-images-<v>.tar.gz` — offline image bundle
+  - `agent-platform-dc-standalone-<v>.tar.gz`
+  - `agent-platform-dc-distribution-<v>.tar.gz`
+  - `agent-platform-k8s-standalone-<v>.tar.gz` (helm-based)
+  - `agent-platform-k8s-ha-<v>.tar.gz` (helm-based)
+  Each per-flavor tarball is **fully self-contained**: `install.sh`,
+  `verify.sh`, `uninstall.sh`, `manifest.yaml`, `.env.example`,
+  `config/` (litellm-config, prometheus), `manifests/`, `scripts/` —
+  everything the operator needs is at the tarball root. The image bundle
+  ships separately and is auto-discovered as a sibling
+  (`../images/images.tar.gz`).
+- **Per-flavor install.sh / verify.sh / uninstall.sh scripts** — 4
+  distinct, purpose-built scripts (no `--flavor` flag, no shared
+  multi-flavor dispatcher). k8s-* scripts use `helm template | kubectl
+  apply`; dc-* scripts use `docker compose`.
+- **Per-flavor .env.example** under `release/envs/<flavor>.env.example`,
+  containing ONLY the variables that flavor reads. The 3-way
+  inconsistency (common/env.example + docker-compose/.env.example +
+  docker-compose/distribution/litellm/.env.example) is gone.
+- **`generate-secrets.sh`** now auto-generates `SECRETS_ENCRYPTION_KEY`
+  (32-byte hex, written to both `.secrets_encryption_key` and `.env`)
+  when the template leaves it empty. Previously this only happened in
+  the dev `start.sh` — install.sh would silently pass an empty key to
+  the backend.
+- **k8s packaging is Helm-only**. The `k8s/{standalone,ha}/raw/`
+  directories (28 envsubst-templated YAMLs) have been removed; the
+  existing Helm chart at `k8s/helm/agent-platform/` is now the single
+  source of truth for both k8s flavors. Each k8s tarball ships the
+  full chart under `manifests/helm/`.
+- **`k8s/helm/` flattened into the per-flavor trees**. The top-level
+  `k8s/helm/agent-platform/` chart has been moved into each flavor's
+  own `manifests/helm/` (now a real directory, not a symlink). Both
+  `k8s/standalone/` and `k8s/ha/` are fully self-contained — each ships
+  Chart.yaml + templates + values files. Two values overlays exist per
+  chart (one for the local flavor, one kept for symmetry with the
+  sibling flavor). `k8s/helm/` is gone.
+- **`Makefile` rewritten** around the 5-tarball model: new targets
+  `package-images`, `package-dc-standalone`, `package-dc-distribution`,
+  `package-k8s-standalone`, `package-k8s-ha`, `package-all` (alias for
+  `package`). `lint-yaml` / `lint-helm` targets removed (their ruby
+  validators were build-time-only and never shipped).
+
+### Removed
+- `release/scripts/{install,verify,uninstall}.sh` (replaced by 4
+  per-flavor scripts).
+- `release/manifest.yaml` (replaced by 5 per-tarball manifests).
+- `k8s/standalone/raw/`, `k8s/ha/raw/` (replaced by Helm chart).
+- `common/scripts/wait-for.sh` (unused at install; only dev `start.sh`
+  used inline `curl`).
+- `common/scripts/validate-yaml.rb`, `common/scripts/validate-helm.rb`
+  (build-time-only, never shipped in releases).
+- `common/docker-tags.txt` (build-time-only).
+- `docker-compose/standalone/.env.example`,
+  `docker-compose/distribution/litellm/.env.example` (dead docs; the
+  canonical templates now live in `release/envs/`).
+
 ### Added
+- **`agent-platform-backend` and `agent-platform-console` services** to
+  `docker-compose/standalone/` (the `dc-standalone` flavor now brings up the
+  full stack — UI + backend + litellm + DB — with one `./start.sh`).
+  - `backend` runs in-network; uses service names `postgres:5432` and
+    `redis:6379` (no `HOST_IP` dance). Mirrors the env-var contract of
+    `agent-platform-backend/deploy/start_backend_docker.sh`.
+  - `console` is nginx + a static SPA; `BACKEND_BASE_URL=http://backend:8080`
+    so /query is proxied to the backend container. Mirrors
+    `agent-platform-console/deploy/start_console_docker.sh`.
+  - `start.sh` auto-generates `SECRETS_ENCRYPTION_KEY` on first run (writes
+    to both `.secrets_encryption_key` and `.env`).
+- **Bundled images**: `quay.io/vmware-ai/agent-platform-backend:latest` and
+  `quay.io/vmware-ai/agent-platform-console:latest` added to
+  `origin-images-list.txt` so `make package-images` includes them in
+  `images/images.tar.gz` for offline installs.
+
+### Changed
+- `release/scripts/install.sh` post-install banner for `dc-standalone` /
+  `dc-distribution` now lists the console, backend (GraphQL + playground),
+  litellm, and prometheus URLs (previously only litellm + prometheus).
+- `release/scripts/verify.sh` for `dc-standalone` / `dc-distribution` now
+  also checks `agent-platform-backend` and `agent-platform-console` containers
+  + their HTTP endpoints.
 - **4 deployment flavors** (out of original plan's "scaffold only"):
   - `k8s/standalone/raw/` — 13 manifests: namespace, backend, litellm, pg,
     redis, frontend, prometheus, secrets. All single-replica; litellm and

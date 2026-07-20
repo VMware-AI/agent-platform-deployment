@@ -3,11 +3,36 @@
 .env
 .env.*
 !.env.example
+# `.env.example` is the install.sh source-of-truth template (rendered into
+# `.env` at install time). Operators may edit and re-commit it — there are
+# no secrets in it, only documented defaults and EXTERNAL_IP.
 common/.env
+common/.env.*
 docker-compose/**/.env
 docker-compose/**/.env.*
+docker-compose/**/.env.example
 k8s/**/.env
 k8s/**/.env.*
+k8s/**/.env.example
+# Symmetric key used to encrypt Postgres column-level secrets at rest.
+# install.sh writes this next to .env on first run; rotating it invalidates
+# every encrypted row, so operators keep it local.
+.secrets_encryption_key
+docker-compose/**/.secrets_encryption_key
+k8s/**/.secrets_encryption_key
+
+# --- render artifacts (generated from *.tmpl at install time) ---
+# The render scripts substitute secrets into these files. They MUST NOT be
+# committed — would leak LITELLM_MASTER_KEY on git push.
+**/prometheus.yml
+!**/prometheus.yml.tmpl
+docker-compose/standalone/.config/
+
+# --- generated TLS certs (install.sh writes them on first run) ---
+# Self-signed or operator-provided — either way, never commit. Host-side
+# paths default to ./certs/tls.{crt,key} inside the flavor directory.
+docker-compose/**/certs/
+docker-compose/**/certs/**
 
 # --- build artifacts ---
 dist/

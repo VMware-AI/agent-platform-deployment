@@ -2,44 +2,60 @@
 
 High-availability k8s deployment. Backend and litellm run with multiple
 replicas + HPA + PDB + Ingress. Postgres and Redis are **external** (managed
-RDS / ElastiCache / etc.) — the manifests only declare `ExternalName`
-Services pointing at your managed endpoints.
+RDS / ElastiCache / etc.) — the chart declares `ExternalName` Services
+pointing at your managed endpoints.
 
-Two representations of the same workload:
-
-- [`raw/`](raw/) — envsubst-templated manifests.
-- [`../helm/agent-platform/values-ha.yaml`](../helm/agent-platform/values-ha.yaml)
-  — equivalent Helm values file.
+The k8s flavor ships **its own self-contained Helm chart** under
+[`manifests/helm/`](manifests/helm/) — `Chart.yaml` + 15 templates +
+3 values files (`values.yaml` defaults, `values-ha.yaml` overlay,
+`values-standalone.yaml` only kept for symmetry with the standalone flavor).
 
 ## Layout
 
+| File / Dir | Contents |
+|---|---|
+| `install.sh` | Renders chart with `values-ha.yaml` overlay + `kubectl apply` + rollout wait + verify |
+| `uninstall.sh` | `helm template … \| kubectl delete -f -` |
+| `verify.sh` | Smoke test (rollout status + HTTP probes + ingress reach) |
+| `manifest.yaml` | Release manifest (version + checksum placeholders) |
+| `.env.example` | All env vars consumed by this flavor |
+| `config/litellm-config.yaml` | Litellm runtime config (bundled into chart via `--set`) |
+| `manifests/helm/` | Self-contained Helm chart for this flavor |
+| `scripts/` | `preflight.sh` + `load-images.sh` + `generate-secrets.sh` (shared with other flavors) |
+
+The chart itself (under `manifests/helm/`):
+
 | File | Resource(s) |
 |---|---|
-| `00-namespace.yaml` | `Namespace` |
-| `01-backend-deployment.yaml` | `Deployment` (rolling, anti-affinity, replicas=${BACKEND_REPLICAS}) |
-| `02-backend-service.yaml` | `Service` (ClusterIP) |
-| `03-litellm-deployment.yaml` | `Deployment` (rolling, anti-affinity, replicas=${LITELLM_REPLICAS}) |
-| `04-litellm-service.yaml` | `Service` (ClusterIP) |
-| `05-litellm-configmap.yaml` | `ConfigMap` (litellm config placeholder) |
-| `06-external-postgres-service.yaml` | `Service` (`ExternalName` → `${PG_HOST}`) |
-| `07-external-redis-service.yaml` | `Service` (`ExternalName` → `${REDIS_HOST}`) |
-| `08-frontend.yaml` | `Deployment` + `Service` (frontend, ClusterIP) |
-| `09-frontend-configmap.yaml` | `ConfigMap` (nginx config) |
-| `10-prometheus.yaml` | `Deployment` + `Service` + `ConfigMap` |
-| `11-ingress.yaml` | `Ingress` (frontend on `${INGRESS_HOST}`) |
-| `12-hpa.yaml` | `HorizontalPodAutoscaler` (backend, litellm) |
-| `13-pdb.yaml` | `PodDisruptionBudget` (backend, litellm) |
-| `14-secrets.yaml` | `Secret` (postgres / litellm / backend) — render-substituted by install.sh |
+| `Chart.yaml` | Chart metadata (`name: agent-platform`, version 0.0.1) |
+| `values.yaml` | Defaults (flavor: standalone — HA overlay switches to external pg/redis) |
+| `values-ha.yaml` | HA overlay (external pg/redis + HPA/PDB/Ingress enabled) |
+| `values-standalone.yaml` | Reference only — equivalent to standalone flavor's overlay |
+| `templates/namespace.yaml` | `Namespace` (when `namespace.create=true`) |
+| `templates/backend.yaml` | backend `Deployment` (rolling, anti-affinity) + `Service` |
+| `templates/litellm.yaml` | litellm `Deployment` (rolling, anti-affinity) + `Service` |
+| `templates/litellm-configmap.yaml` | litellm runtime config |
+| `templates/postgres.yaml` | in-cluster pg — disabled in HA overlay |
+| `templates/postgres-external.yaml` | external pg `Service` (`ExternalName` → `${PG_HOST}`) |
+| `templates/redis.yaml` | in-cluster redis — disabled in HA overlay |
+| `templates/redis-external.yaml` | external redis `Service` (`ExternalName` → `${REDIS_HOST}`) |
+| `templates/frontend.yaml` | nginx frontend `Deployment` + `ConfigMap` + `Service` (ClusterIP) |
+| `templates/prometheus.yaml` | prometheus `Deployment` + `Service` + scrape-cm |
+| `templates/ingress.yaml` | `Ingress` (frontend on `${INGRESS_HOST}`) |
+| `templates/hpa.yaml` | `HorizontalPodAutoscaler` (backend + litellm) |
+| `templates/pdb.yaml` | `PodDisruptionBudget` (backend + litellm) |
+| `templates/secrets.yaml` | `Secret`s (postgres / litellm / backend) |
+| `templates/_helpers.tpl` | label / selector helpers |
 
 ## Required env vars
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `NAMESPACE` | `agent-platform` | all manifests |
-| `BACKEND_IMAGE` | `quay.io/agent-platform-backend:v0.0.1-20260625` | 01 |
-| `LITELLM_IMAGE` | `quay.io/vmware-ai/litellm:v1.89.4` | 03 |
-| `PROMETHEUS_IMAGE` | `quay.io/vmware-ai/prometheus:v3.5.4` | 10 |
-| `FRONTEND_IMAGE` | `quay.io/vmware-ai/agent-platform-frontend:v0.0.1-20260625` | 08 |
+| `BACKEND_IMAGE` | `quay.io/agent-platform-backend:v0.0.1-20260625` | backend Deployment |
+| `LITELLM_IMAGE` | `quay.io/vmware-ai/litellm:v1.89.4` | litellm Deployment |
+| `PROMETHEUS_IMAGE` | `quay.io/vmware-ai/prometheus:v3.5.4` | prometheus Deployment |
+| `CONSOLE_IMAGE` | `quay.io/vmware-ai/agent-platform-console:latest` | frontend Deployment |
 | `BACKEND_REPLICAS` | `3` | minReplicas for backend HPA + initial replicas |
 | `BACKEND_MAX_REPLICAS` | `10` | maxReplicas for backend HPA |
 | `LITELLM_REPLICAS` | `3` | same for litellm |
@@ -61,21 +77,38 @@ Secrets (required): `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`,
 
 ## Install
 
-```bash
-cat > .env <<'EOF'
-NAMESPACE=agent-platform
-PG_HOST=my-pg.cluster-abc.us-east-1.rds.amazonaws.com
-REDIS_HOST=my-redis.xxxxx.use1.cache.amazonaws.com
-LITELLM_MASTER_KEY=sk-...
-LITELLM_SALT_KEY=$(openssl rand -hex 16)
-POSTGRES_USER=agentplatform_user
-POSTGRES_PASSWORD=$(openssl rand -hex 16)
-POSTGRES_DB=agentplatform
-ADMIN_BOOTSTRAP_PASSWORD=$(openssl rand -hex 16)
-EOF
+From a fresh clone (source-tree mode):
 
-bash common/scripts/render-templates.sh \
-  --src=k8s/ha/raw --dst=build \
-  --env-file=.env
-kubectl apply -f build/
+```bash
+cd k8s/ha
+./install.sh
+```
+
+From a release tarball:
+
+```bash
+tar -xzf agent-platform-images-<ver>.tar.gz
+tar -xzf agent-platform-k8s-ha-<ver>.tar.gz
+cd k8s-ha
+cp .env.example .env
+$EDITOR .env        # MUST set PG_HOST, REDIS_HOST, INGRESS_HOST + secrets
+./install.sh
+```
+
+Direct helm (dev only — bypasses install.sh's preflight / image load / verify):
+
+```bash
+helm template agent-platform manifests/helm/ \
+  -f manifests/helm/values.yaml \
+  -f manifests/helm/values-ha.yaml \
+  --set postgres.external.host=my-pg.cluster-abc.us-east-1.rds.amazonaws.com \
+  --set redis.external.host=my-redis.xxxxx.use1.cache.amazonaws.com \
+  --set secrets.litellmMasterKey=sk-... \
+  --set secrets.litellmSaltKey=$(openssl rand -hex 16) \
+  --set secrets.postgresUsername=agentplatform_user \
+  --set secrets.postgresPassword=$(openssl rand -hex 16) \
+  --set secrets.postgresDatabase=agentplatform \
+  --set secrets.backendAdminBootstrapPassword=$(openssl rand -hex 16) \
+  --namespace agent-platform --create-namespace \
+  | kubectl apply -f -
 ```

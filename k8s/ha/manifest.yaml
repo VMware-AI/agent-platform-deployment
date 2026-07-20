@@ -1,0 +1,20 @@
+# Per-flavor release manifest. Bundled into agent-platform-k8s-ha-<v>.tar.gz.
+
+flavor: k8s-ha
+version: 0.0.0          # overwritten by Makefile (git describe)
+
+images:
+  bundle: ../images/images.tar.gz
+  sha256: ""             # overwritten by Makefile after `docker save | gzip`
+
+install:
+  # k8s-ha: external postgres + redis (managed), multiple replicas + HPA +
+  # PDB + Ingress. PG_HOST / REDIS_HOST / INGRESS_HOST are required env vars.
+  namespace: agent-platform
+  helm_values_overlay: manifests/helm/values-ha.yaml
+  requires_secrets_encryption_key: true
+  requires_helm: true
+  required_env_vars:
+    - PG_HOST
+    - REDIS_HOST
+    - INGRESS_HOST

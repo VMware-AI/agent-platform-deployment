@@ -1,0 +1,16 @@
+{{- if and .Values.postgres.external.enabled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    {{- include "agent-platform.componentSelectorLabels" (dict "Chart" .Chart "Release" .Release "Values" .Values "component" "database-external") | nindent 4 }}
+spec:
+  type: ExternalName
+  externalName: {{ .Values.postgres.external.host }}
+  ports:
+    - name: postgres
+      port: {{ .Values.postgres.external.port }}
+      protocol: TCP
+{{- end }}

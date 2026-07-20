@@ -1,0 +1,324 @@
+# RUNBOOK — dc-standalone operator guide
+
+This runbook covers the **operational** side of dc-standalone: how to deploy,
+check health, update config, and tear down. The narrative quickstart is in
+[README.md](README.md); this file is the detailed, step-by-step reference.
+
+> Tarball layout (what `make package-dc-standalone` ships):
+>
+> ```
+> agent-platform-dc-standalone-<v>/
+> ├── install.sh, verify.sh, uninstall.sh
+> ├── manifest.yaml, README.md, dc-standalone-operations.md  ← this file (English)
+> │                       # or dc-standalone-operations.<locale>.md when localized
+> ├── .env.example
+> ├── prometheus.yml.tmpl                ← install.sh renders this → ./prometheus.yml
+> ├── config/                              ← litellm-config.yaml (no prometheus.yml here)
+> ├── manifests/docker-compose.yml + init-db.sh
+> └── scripts/preflight.sh + load-images.sh
+> ```
+>
+> Sibling: `agent-platform-images-<v>/images/images.tar.gz` (offline image bundle)
+
+---
+
+## 1. Deploy from a release tarball (offline)
+
+```bash
+# On the target host (Linux box, docker installed):
+mkdir -p /opt/agent-platform && cd /opt/agent-platform
+
+# Lay out the two tarballs as siblings:
+tar -xzf /path/to/agent-platform-images-<v>.tar.gz       # produces agent-platform-images-<v>/
+tar -xzf /path/to/agent-platform-dc-standalone-<v>.tar.gz # produces agent-platform-dc-standalone-<v>/
+
+cd agent-platform-dc-standalone-<v>
+cp .env.example .env
+
+# (optional) edit .env — see §3 for the knobs you actually need to set
+$EDITOR .env
+
+./install.sh
+```
+
+`install.sh` will, in order:
+
+1. Validate `--env-file` if passed, otherwise generate `.env` from
+   `.env.example` via the embedded secret-fill step (mirrors
+   `common/scripts/generate-secrets.sh`).
+2. Validate `EXTERNAL_IP` — refuses empty / `0.0.0.0` / `localhost` /
+   `127.x.x.x` / `::1`. Use a real LAN IP, not a placeholder.
+3. Auto-generate any empty secrets: `LITELLM_MASTER_KEY`
+   (`sk-local-<hex>`), `LITELLM_SALT_KEY`, `POSTGRES_PASSWORD`,
+   `ADMIN_BOOTSTRAP_PASSWORD` (mixed-case base64, complexity-compliant),
+   `SECRETS_ENCRYPTION_KEY` (32-byte hex). Operator-supplied values are
+   preserved. `SECRETS_ENCRYPTION_KEY` is **also** mirrored to a sibling
+   `.secrets_encryption_key` file for backup.
+4. Default any missing-but-referenced values in `.env` (e.g. `POSTGRES_USER`,
+   `POSTGRES_DB`) so the compose file never sees a blank string.
+5. Bootstrap TLS — `${SSL_CERT_PATH:-certs/tls.crt}` / `${SSL_KEY_PATH:-certs/tls.key}`.
+   Reuse operator-supplied files verbatim if present, else generate a
+   365-day self-signed cert with SAN for `EXTERNAL_IP`, `127.0.0.1`,
+   `localhost` (so `curl -k` from the host works for smoke tests).
+6. Auto-fill `ALLOWED_ORIGINS` — set to `https://${EXTERNAL_IP}` if empty
+   (console always serves HTTPS, default port 443, so no port suffix);
+   append if non-empty but missing that URL.
+7. Run `scripts/preflight.sh` (docker, compose plugin, arch, disk).
+8. Verify SHA256 against `manifest.yaml` if a non-empty `images.sha256`
+   is set, then `scripts/load-images.sh ../images/images.tar.gz` →
+   `docker load -i`. (Source-tree path goes `docker compose pull` instead.)
+9. **Render `prometheus.yml.tmpl` → `prometheus.yml`** in the install
+   root — substitutes the same `LITELLM_MASTER_KEY` into Bearer
+   credentials so prometheus can scrape litellm's `/metrics`. Re-renders
+   every install so rotated keys are picked up automatically. Rendered
+   file is gitignored + mode 600.
+10. Set `CONFIG_DIR=<install-root>/config` so compose file volume paths
+    resolve to the in-tarball `config/` dir (not `../../common`). Then
+    `docker compose -f manifests/docker-compose.yml --env-file .env
+    -p agent-platform up -d`.
+11. `./verify.sh` — smoke test the **7 containers** + **5 HTTP probes** +
+    prometheus target-state check (incl. grafana + litellm + self).
+
+**Expected duration**: 60–120s on a warm docker cache (image pull + first-time
+postgres init + backend migrations).
+
+---
+
+## 2. Deploy from the source tree (online)
+
+```bash
+git clone <repo>
+cd agent_platform-deployment/docker-compose/standalone
+./install.sh
+```
+
+`install.sh` auto-detects the layout — same flow as §1 but:
+
+- It runs from the source tree; the compose file's `${CONFIG_DIR:-../../common}`
+  default resolves to `<repo>/common/` (correct for this layout).
+- It does `docker compose pull` instead of `load-images.sh`, so the images
+  come from the registry directly. Requires outbound network to
+  `quay.io/vmware-ai/*` and `quay.io/agent-platform-*`.
+- It invokes `./verify.sh` at the end, so the smoke-test summary matches §1.
+
+---
+
+## 3. Browser access from another machine
+
+By default the stack binds services to two distinct interfaces:
+
+| Service | Host bind | Container port | Notes |
+|---|---|---|---|
+| console | `${BIND_IP:-0.0.0.0}:${CONSOLE_PORT}` → EXTERNAL_IP-aware | 443 (HTTPS) | The console image always serves HTTPS; CONSOLE_PORT defaults to 443. |
+| backend | `127.0.0.1:${BACKEND_PORT:-8080}` | 8080 | Loopback only — proxied through the console. |
+| litellm | `127.0.0.1:4000` | 4000 | Loopback only — same as backend. |
+| prometheus | `${BIND_IP:-0.0.0.0}:9090` | 9090 | Exposed for ad-hoc inspection of the scrape state. |
+| grafana | `${BIND_IP:-0.0.0.0}:3000` | 3000 | Exposed for dashboards. |
+
+Decide the listen interface with these knobs:
+
+1. **`EXTERNAL_IP`** — required, the IP you put in the browser URL.
+   `.env.example` ships it empty and `install.sh` rejects empty /
+   `0.0.0.0` / `localhost` / `127.x.x.x` / `::1`:
+   ```bash
+   EXTERNAL_IP=192.168.1.42   # only this NIC serves the UI
+   ```
+2. **`CONSOLE_PORT`** — host port mapped to console :443 (HTTPS).
+   Default 443. To avoid root on Linux, set:
+   ```bash
+   CONSOLE_PORT=8443
+   ```
+   Then visit `https://<EXTERNAL_IP>:8443/` (not `:443`).
+3. **`BIND_IP`** — overrides the listen-side interface independently
+   of `EXTERNAL_IP`. Defaults to `0.0.0.0`. Set this if you want the
+   console/grafana/prometheus to bind only on a specific NIC even when
+   `EXTERNAL_IP` is on a different one (e.g. dual-homed servers).
+4. **`ALLOWED_ORIGINS`** is auto-managed by `install.sh` — set to
+   `https://${EXTERNAL_IP}` if empty; appended if non-empty but missing
+   that URL. You usually don't need to touch it.
+
+**Re-apply** the changes:
+
+```bash
+./install.sh up                                # both modes — re-runs up -d
+# OR (source tree, same effect):
+docker compose -p agent-platform up -d
+```
+
+The `ALLOWED_ORIGINS` change alone only needs a backend restart:
+
+```bash
+docker compose -p agent-platform restart backend
+```
+
+---
+
+## 4. Health checks
+
+`verify.sh` exercises the 7 named containers plus 5 HTTP probes plus a
+prometheus scrape-state assertion. Every check should pass silently (exit 0,
+no output). The recipes below are the same probes `verify.sh` runs.
+
+```bash
+# Container-level (no network)
+docker compose -p agent-platform ps   # 7 should be "running" / "healthy":
+                                       # litellm, postgres, redis,
+                                       # litellm-prometheus,
+                                       # agent-platform-backend,
+                                       # agent-platform-console, grafana
+
+# HTTP probes
+curl -fsS http://localhost:4000/health/liveliness                    # litellm
+# Prom + console + grafana bind EXTERNAL_IP-side. Use that IP, not loopback:
+PROM_HOST="${EXTERNAL_IP:-127.0.0.1}"
+curl -fsS "http://${PROM_HOST}:9090/-/ready"                          # prometheus
+# Prom must actually be scraping litellm (Bearer auth in rendered
+# prometheus.yml). Should report ≥2 active up-targets (litellm + self).
+curl -fsS "http://${PROM_HOST}:9090/api/v1/targets?state=active" \
+  | grep '"health":"up"'
+curl -fsS "http://localhost:${BACKEND_PORT:-8080}/healthz"             # backend
+curl -fsS "https://${PROM_HOST}:${CONSOLE_PORT:-443}/"                # console SPA
+# In-network reach for the console (catches Mac/OrbStack quirks where the
+# host-side EXTERNAL_IP bind may be unreachable even when the container is up).
+docker exec grafana wget -qO- --timeout=3 \
+  "http://console:${CONSOLE_PORT:-443}/"
+curl -fsS "http://${PROM_HOST}:3000/api/health"                       # grafana
+
+# End-to-end GraphQL (browser → console → backend) — only after CONSOLE_PORT works
+curl -fsS -X POST "http://localhost:${BACKEND_PORT:-8080}/query" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"{ __typename }"}'
+# should return JSON with "data": {"__typename": "Query"}
+
+# One-shot smoke test (mirrors what install.sh runs)
+./verify.sh
+```
+
+---
+
+## 5. Updating config
+
+| Knob | What it controls | Reload scope |
+|---|---|---|
+| `EXTERNAL_IP`, `BIND_IP` | Bind interface for console/grafana/prometheus | `docker compose up -d` (recreates containers with new port mappings) |
+| `CONSOLE_PORT` | Host port mapped to console :443 (HTTPS) | `docker compose up -d` |
+| `BACKEND_PORT` | Host port mapped to backend :8080 (loopback) | `docker compose up -d` |
+| `ALLOWED_ORIGINS` | Backend CORS allowlist | `docker compose restart backend` |
+| `ADMIN_BOOTSTRAP_PASSWORD` | Admin login | `docker compose restart backend` |
+| `LITELLM_RECONCILE_*`, `POOL_SYNC_*`, `DB_MAX_*`, `SECRETS_AUDIT_ENABLED`, `SECRETS_ROTATION_INTERVAL_SECONDS` | Backend runtime tuning | `docker compose restart backend` |
+| `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY` | litellm admin API | `docker compose restart litellm` (and re-run any cached config that referenced the old key) |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | DB identity | **Not live-updatable** — requires re-install |
+| `IMAGE_REGISTRY` | Mirror all images to a private registry | `docker compose pull && docker compose up -d` |
+| `LITELLM_IMAGE` / `BACKEND_IMAGE` / `CONSOLE_IMAGE` / `POSTGRES_IMAGE` / `REDIS_IMAGE` / `PROMETHEUS_IMAGE` / `GRAFANA_IMAGE` | Per-service image tag | `docker compose pull && docker compose up -d` |
+
+After any change, re-run `./verify.sh`.
+
+---
+
+## 6. Logs & debugging
+
+```bash
+# Tail one service
+docker compose -p agent-platform logs -f --tail=100 backend
+docker compose -p agent-platform logs -f --tail=100 litellm
+docker compose -p agent-platform logs -f --tail=100 console
+
+# Tail everything
+docker compose -p agent-platform logs -f --tail=50
+
+# Shell into a container
+docker compose -p agent-platform exec backend sh
+docker compose -p agent-platform exec postgres psql -U agentplatform_user agentplatform
+
+# Inspect compose state
+docker compose -p agent-platform ps -a
+docker compose -p agent-platform top backend
+```
+
+Common failures and where to look first:
+
+| Symptom | First check |
+|---|---|
+| Console 502 on `/query` | `docker compose logs backend` (most likely migration or DB connection) |
+| CORS error in browser console | `ALLOWED_ORIGINS` in `.env` doesn't include `https://${EXTERNAL_IP}` (install.sh manages this) |
+| Backend won't start | `docker compose logs backend` (likely `DATABASE_URL` or `SECRETS_ENCRYPTION_KEY` issue) |
+| Console shows HTTPS cert warning | Self-signed — expected. Pre-place your cert at `SSL_CERT_PATH` / `SSL_KEY_PATH` to silence. |
+| litellm returns 500 on `/key/generate` | `docker compose logs litellm` (DB schema not migrated — first boot takes ~10s) |
+| Prometheus 502 on scrape | `docker compose logs litellm-prometheus` (config syntax error in `prometheus.yml` — re-installed every run from `prometheus.yml.tmpl`) |
+
+---
+
+## 7. Stop vs clean vs uninstall
+
+| Command | Containers | Volumes (pg_data, redis_data, litellm_prom_data, grafana_data) | `.env`, `.secrets_encryption_key` |
+|---|---|---|---|
+| `./uninstall.sh` | removed | **kept** (DB survives) | kept |
+| `./uninstall.sh --purge` | removed | **wiped** (compose `down -v`) | kept |
+| `rm -f .env .secrets_encryption_key` | — | — | wiped |
+| `./install.sh down` | removed | kept | kept |
+| `./install.sh clean` | removed | wiped | kept |
+| `rm -rf <install-root>` | — | — | everything gone |
+
+Notes:
+
+- The volumes live in docker's named-volume store, not in your install root.
+  `./uninstall.sh --purge` only removes them if compose created them with
+  `docker compose down -v`. If you moved `pg_data` to a host bind-mount,
+  you'll need to `rm -rf` it manually.
+- `.secrets_encryption_key` is **never** deleted by any uninstall script —
+  intentional, because losing it strands every encrypted credential in
+  `platform_secrets`. Back it up before uninstalling.
+- The **images** (7 docker images, ~3 GB — litellm / postgres / redis /
+  prometheus / backend / console / grafana) stay in the docker image cache
+  after uninstall. To reclaim disk: `docker image prune -a` (careful —
+  this removes ALL unused images, not just ours).
+
+---
+
+## 8. Reinstall / upgrade
+
+To move to a newer version while keeping data:
+
+1. `./uninstall.sh` (no `--purge` — keeps volumes).
+2. Replace the install-root directory with the new tarball.
+3. **Restore `.env` and `.secrets_encryption_key`** from backup, OR let
+   `install.sh` generate new ones (this will strand all encrypted
+   credentials because the new `SECRETS_ENCRYPTION_KEY` won't match
+   the old DB rows).
+4. `cd <new-install-root> && ./install.sh`.
+
+Image upgrade only (no compose changes):
+
+```bash
+docker compose -p agent-platform pull
+docker compose -p agent-platform up -d
+```
+
+---
+
+## 9. Filesystem layout after install
+
+```
+<install-root>/                           # created from the tarball
+├── .env                                  # created by install.sh (or by `cp .env.example .env`)
+├── .secrets_encryption_key               # created by install.sh (mirror of SECRETS_ENCRYPTION_KEY)
+├── certs/tls.crt + tls.key               # created by install.sh if SSL_CERT_PATH/SSL_KEY_PATH unset
+├── install.sh, verify.sh, uninstall.sh
+├── README.md, dc-standalone-operations.md
+├── manifest.yaml
+├── prometheus.yml.tmpl                   # source for the rendered config
+├── prometheus.yml                        # generated; gitignored; mode 600
+├── config/
+│   └── litellm-config.yaml
+├── manifests/
+│   ├── docker-compose.yml
+│   └── init-db.sh
+└── scripts/…
+
+# Docker state (NOT in <install-root>):
+docker volume ls | grep agent-platform
+  agent-platform_pg_data
+  agent-platform_redis_data
+  agent-platform_litellm_prom_data
+  agent-platform_grafana_data
+```

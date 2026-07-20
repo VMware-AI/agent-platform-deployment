@@ -1,15 +1,28 @@
-# Local LiteLLM gateway (data plane) for end-to-end testing with the Go control
-# plane. The backend pushes the model list via /model/new and mints virtual keys
-# via /key/generate — so this config stays minimal (master key + DB) and the real
-# gateway-integration code is what gets exercised.
+# Local LiteLLM gateway (data plane) + agent-platform-backend (control plane) +
+# their shared postgres / redis / prometheus. Backend pushes the model list via
+# /model/new and mints virtual keys via /key/generate — so the litellm config
+# stays minimal (master key + DB) and the real gateway-integration code is
+# what gets exercised.
 #
 # This is the `dc-standalone` flavor: control plane + litellm share a single
 # postgres (with `litellm_db` created on first boot via init-db.sh) and a single
 # redis. The shared litellm config + prometheus scrape config are bind-mounted
 # from ../../common/ (single source of truth across all 4 flavors).
 #
+# Backend reaches postgres/redis via service names (same docker network), so
+# DATABASE_URL/REDIS_URL use `postgres:5432` and `redis:6379` — NOT 127.0.0.1,
+# which inside the container would resolve to the container's own loopback.
+# (For the `start_backend_docker.sh` pattern — backend outside compose — see
+# ../../README and the backend repo's deploy/start_backend_docker.sh.)
+#
+# All image refs are assembled as `${IMAGE_REGISTRY}/${IMAGE_VAR}` (e.g.
+# `${IMAGE_REGISTRY:-quay.io/vmware-ai}/${LITELLM_IMAGE:-litellm:v1.89.4}`).
+# Change IMAGE_REGISTRY in .env to mirror the whole stack to a private
+# registry. Required env var EXTERNAL_IP must be a real server IP — install.sh
+# validates and rejects empty / localhost / 0.0.0.0 / 127.x.x.x.
+#
 # Ports are chosen to NOT clash with a native homebrew postgres (5432) or the dev
-# stack's redis (6379): litellm=4000, shared postgres=5433.
+# stack's redis (6379): backend=8080 (host), litellm=4000, shared postgres=5433.
 #
 # Usage:
 #   cd docker-compose/standalone
@@ -18,47 +31,66 @@ services:
   litellm:
     # Mirrored from litellm/litellm:v1.89.4 to quay.io/vmware-ai/litellm:v1.89.4
     # (avoids the poisoned 1.82.7/1.82.8 releases; pin to this digest in prod).
-    image: ${LITELLM_IMAGE:-quay.io/vmware-ai/litellm:v1.89.4}
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${LITELLM_IMAGE:-litellm:v1.89.4}
     container_name: litellm
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # The litellm image doesn't ship wget / curl. Use Python's urllib (always
+    # present) to hit /health/liveliness. Without this block, downstream
+    # `depends_on: service_healthy` (e.g. backend) can't start.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=2); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     ports:
-      - "4000:4000"
+      # Loopback only — only the backend (in-network) talks to litellm. No
+      # reason to expose it on the host's external interface.
+      - "127.0.0.1:4000:4000"
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/litellm_db
       LITELLM_LOG: "INFO"
     volumes:
-      - ../../common/litellm-config.yaml:/app/config.yaml:ro
+      # ${CONFIG_DIR:-../../common} resolves correctly in BOTH layouts:
+      #   - source tree:    defaults to <repo>/common/   (compose at docker-compose/standalone/)
+      #   - release tarball: install.sh exports CONFIG_DIR=<SCRIPT_DIR>/config so the
+      #                       same compose file works when packaged into manifests/
+      - ${CONFIG_DIR:-../../common}/litellm-config.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     restart: always
 
   postgres:
-    image: quay.io/vmware-ai/postgres:16
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${POSTGRES_IMAGE:-postgres:16}
     container_name: postgres
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-agentplatform}    # litellm's db name is litellm_db
       POSTGRES_USER: ${POSTGRES_USER:-agentplatform_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentplatform_passwd}
+    # 5433 host → avoid clashing with native/homebrew pg on 5432. Loopback only —
+    # only the host operator can psql into it; the backend uses the in-network
+    # `postgres:5432` instead.
     ports:
-      - "127.0.0.1:5433:5432" # 5433 host → avoid clashing with native/homebrew pg on 5432
+      - "127.0.0.1:5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentplatform_user}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentplatform_user} -d ${POSTGRES_DB:-agentplatform}"]
       interval: 3s
       timeout: 3s
       retries: 20
     restart: always
 
   redis:
-    image: quay.io/vmware-ai/redis:7
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${REDIS_IMAGE:-redis:7}
     container_name: redis
+    # Loopback only — host operator can redis-cli into it; the backend uses the
+    # in-network `redis:6379` instead.
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
@@ -71,18 +103,170 @@ services:
     restart: always
 
   litellm-prometheus:
-    image: quay.io/vmware-ai/prometheus:v3.5.4
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${PROMETHEUS_IMAGE:-prometheus:v3.5.4}
     container_name: litellm-prometheus
+    # Exposed to the external network (same as the console) so monitoring
+    # tools / dashboards running outside the host can scrape `:9090`.
+    # Bind IP follows EXTERNAL_IP — set in .env to limit exposure to a
+    # specific NIC. Use the `:9090/metrics` and `:9090/alerts` paths.
     ports:
-      - "9090:9090"
+      - "${BIND_IP:-0.0.0.0}:9090:9090"
     volumes:
-      - ../../common/prometheus.yml:/etc/prometheus/prometheus.yml
+      # Rendered at install time by install.sh from prometheus.yml.tmpl
+      # (with the LITELLM_MASTER_KEY substituted into the Bearer credentials).
+      # The gitignored ./prometheus.yml lives next to install.sh.
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
       - litellm_prom_data:/prometheus
+    # wget is built into the prometheus image; /-/ready is the standard
+    # health endpoint. Without this block, downstream `depends_on:
+    # service_healthy` (e.g. grafana) can't start.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: always
     depends_on:
       - litellm
+
+  # ---------------------------------------------------------------------------
+  # agent-platform-backend (control plane) — mirrors the env-var contract of
+  # backend repo's deploy/start_backend_docker.sh, except in-network service
+  # names replace HOST_IP (since the backend runs in this same compose network).
+  # ---------------------------------------------------------------------------
+  backend:
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${BACKEND_IMAGE:-agent-platform-backend:latest}
+    container_name: agent-platform-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
+    ports:
+      # Loopback only — the console (nginx) proxies /query to the backend
+      # in-network, so external browsers never reach this port directly.
+      # For host-side debugging use `curl http://localhost:8080/`.
+      - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
+    environment:
+      # Runtime / network — service names (NOT 127.0.0.1; that's the container's
+      # own loopback and would miss postgres/redis). HTTP_ADDR defaults to
+      # ":8080" inside the backend binary; host-side port is mapped via BACKEND_PORT.
+      APP_ENV: ${APP_ENV:-prod}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
+      DB_AUTO_MIGRATE: ${DB_AUTO_MIGRATE:-true}
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-28800}
+      ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD}
+      # Required: credentials are stored encrypted under this key. The key is
+      # auto-generated by start.sh into .secrets_encryption_key on first run;
+      # BACK IT UP — losing it strands every encrypted credential.
+      SECRETS_ENCRYPTION_KEY: ${SECRETS_ENCRYPTION_KEY}
+      # Optional: forward if set in the shell (.env forwards these verbatim).
+      CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:-}
+      SECRETS_ENCRYPTION_KEYS: ${SECRETS_ENCRYPTION_KEYS-}
+      SECRETS_ROTATION_INTERVAL_SECONDS: ${SECRETS_ROTATION_INTERVAL_SECONDS-}
+      SECRETS_AUDIT_ENABLED: ${SECRETS_AUDIT_ENABLED-}
+      # Reconciler / spend / probe.
+      LITELLM_RECONCILE_INTERVAL_SECONDS: ${LITELLM_RECONCILE_INTERVAL_SECONDS-}
+      PROVIDER_PROBE_INTERVAL_SECONDS: ${PROVIDER_PROBE_INTERVAL_SECONDS-}
+      OBS_SPEND_CACHE_TTL_SECONDS: ${OBS_SPEND_CACHE_TTL_SECONDS-}
+      PERM_CACHE_TTL_SECONDS: ${PERM_CACHE_TTL_SECONDS-}
+      # Resource-pool sync.
+      POOL_SYNC_INTERVAL_SECONDS: ${POOL_SYNC_INTERVAL_SECONDS-}
+      POOL_SYNC_TIMEOUT_SECONDS: ${POOL_SYNC_TIMEOUT_SECONDS-}
+      POOL_SYNC_MAX_RETRIES: ${POOL_SYNC_MAX_RETRIES-}
+      POOL_SYNC_BREAKER_THRESHOLD: ${POOL_SYNC_BREAKER_THRESHOLD-}
+      POOL_SYNC_BREAKER_OPEN_SECONDS: ${POOL_SYNC_BREAKER_OPEN_SECONDS-}
+      # Postgres pool tuning.
+      DB_MAX_OPEN_CONNS: ${DB_MAX_OPEN_CONNS-}
+      DB_MAX_IDLE_CONNS: ${DB_MAX_IDLE_CONNS-}
+      DB_CONN_MAX_LIFETIME_MINUTES: ${DB_CONN_MAX_LIFETIME_MINUTES-}
+      # Agent / scope.
+      AGENT_PKG_BASE_URL: ${AGENT_PKG_BASE_URL-}
+      AGENT_KEEP_VERSIONS: ${AGENT_KEEP_VERSIONS-}
+      AGENT_USER: ${AGENT_USER-}
+      ENV_SCOPE_ENABLED: ${ENV_SCOPE_ENABLED-}
+    restart: always
+
+  # ---------------------------------------------------------------------------
+  # agent-platform-console (control-plane UI) — mirrors the env contract of
+  # console repo's deploy/start_console_docker.sh, except the backend URL uses
+  # the in-network service name `backend` (since console + backend share this
+  # compose network). The console image is nginx + a static SPA; it exposes
+  # :80 and proxies /query → BACKEND_BASE_URL.
+  # ---------------------------------------------------------------------------
+  console:
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${CONSOLE_IMAGE:-agent-platform-console:latest}
+    container_name: agent-platform-console
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      # 443 = HTTPS entry (TLS terminated by the console image; SSL_ENABLE=true).
+      #  80 = plain-HTTP listener that 301-redirects to 443 (SSL_REDIRECT=true).
+      # Both ports hardcoded — this flavor always serves HTTPS in prod.
+      - "${BIND_IP:-0.0.0.0}:443:443"
+      - "${BIND_IP:-0.0.0.0}:80:80"
+    environment:
+      # In-network backend URL — service name, NOT 127.0.0.1 (which would
+      # resolve to the console container's own loopback and 502 /query).
+      BACKEND_BASE_URL: http://backend:8080
+      # TLS — console image handles termination + 80→443 redirect internally.
+      # Container-internal cert paths are hardcoded; SSL_ENABLE/SSL_REDIRECT
+      # are non-negotiable for this flavor. install.sh renders the cert files
+      # to ${SSL_CERT_PATH} / ${SSL_KEY_PATH} on the host; we bind-mount
+      # each into the canonical container path.
+      SSL_ENABLE: "true"
+      SSL_REDIRECT: "true"
+      SSL_CERT_PATH: /etc/nginx/certs/tls.crt
+      SSL_KEY_PATH:  /etc/nginx/certs/tls.key
+    volumes:
+      # Each file bind-mounted individually so the operator only needs to
+      # point SSL_CERT_PATH / SSL_KEY_PATH at any two files on the host.
+      - ${SSL_CERT_PATH}:/etc/nginx/certs/tls.crt:ro
+      - ${SSL_KEY_PATH}:/etc/nginx/certs/tls.key:ro
+    restart: always
+
+  # ---------------------------------------------------------------------------
+  # Grafana — observability dashboard. Auto-provisioned with the Prometheus
+  # datasource and an offline'd LiteLLM dashboard (see ./grafana/). Login
+  # credentials default to admin/admin in dev; override via
+  # GRAFANA_ADMIN_USER / GRAFANA_ADMIN_PASSWORD in .env.
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${GRAFANA_IMAGE:-grafana:10.4.0}
+    container_name: grafana
+    depends_on:
+      litellm-prometheus:
+        condition: service_healthy
+    ports:
+      - "${BIND_IP:-0.0.0.0}:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER:     ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      # Provisioning is read-only — operators edit files in the repo,
+      # not the container's filesystem.
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      # Persistence for grafana-internal state (dashboards saved via UI, users,
+      # preferences). SQLite under /var/lib/grafana; survives container restarts.
+      - grafana_data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: always
 
 volumes:
   pg_data:
   redis_data:
   litellm_prom_data:
+  grafana_data:

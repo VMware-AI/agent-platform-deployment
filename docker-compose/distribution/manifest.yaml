@@ -1,0 +1,14 @@
+# Per-flavor release manifest. Bundled into agent-platform-dc-distribution-<v>.tar.gz.
+
+flavor: dc-distribution
+version: 0.0.0          # overwritten by Makefile (git describe)
+
+images:
+  bundle: ../images/images.tar.gz
+  sha256: ""             # overwritten by Makefile after `docker save | gzip`
+
+install:
+  backend_port: 8080
+  console_port: 80
+  # dc-distribution parent stack hardcodes pg/redis creds (local-dev only).
+  requires_secrets_encryption_key: false

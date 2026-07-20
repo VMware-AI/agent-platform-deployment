@@ -1,28 +1,64 @@
 # Minimal LiteLLM config — the control plane (Go backend) manages the model list
 # at runtime via /model/new, so we only declare the master key + DB here. You can
-# optionally pre-seed a model below instead of pushing it from the backend.
-#
-# This file is mounted read-only into litellm containers in both docker-compose
-# flavors AND rendered into a ConfigMap for the k8s flavors. Single source of truth.
+# optionally pre-seed a minimax model below instead of pushing it from the backend.
 general_settings:
   # Required so the control plane can add models at runtime via /model/new
   # (persisted to the DB) instead of only via config.yaml.
   store_model_in_db: true
+  background_health_checks: true
+  health_check_details: true
+  health_check_interval: 300
+  enable_health_check_routing: true
+  disable_admin_ui: true
+  docs_url: ""
+  allowed_fails_policy:
+    default: 2
 
 router_settings:
-  routing_strategy: simple-shuffle
-  # In docker-compose this resolves to the redis service name.
-  # In k8s this resolves to the redis Service (standalone) or the external Redis
-  # Service (ha). If your upstream LLM doesn't need rate-limit sync, you can drop
-  # these keys — single-instance deployments don't strictly need redis.
-  redis_host: "redis"
+  routing_strategy: latency-based-routing
+  routing_strategy_args:
+    ttl: 3600
+  redis_host: "redis" # 对应 docker-compose 中的服务名
   redis_port: 6379
+  allowed_fails: 2
+  cooldown_time: 60
+  num_retries: 2
+  retry_policy: {                          # Dict[str, int]: retry policy for different types of exceptions
+    "AuthenticationErrorRetries": 3,
+    "TimeoutErrorRetries": 3,
+    "RateLimitErrorRetries": 3,
+    "ContentPolicyViolationErrorRetries": 4,
+    "InternalServerErrorRetries": 4
+  }
+  allowed_fails_policy: {
+    "BadRequestErrorAllowedFails": 1000, # Allow 1000 BadRequestErrors before cooling down a deployment
+    "AuthenticationErrorAllowedFails": 10, # int 
+    "TimeoutErrorAllowedFails": 12, # int 
+    "RateLimitErrorAllowedFails": 10000, # int 
+    "ContentPolicyViolationErrorAllowedFails": 15, # int 
+    "InternalServerErrorAllowedFails": 20, # int 
+  }
 
 litellm_settings:
-  drop_params: true   # tolerate provider param differences
-  # Prometheus callback — the prometheus sidecar scrapes :4000.
-  success_callbacks: ["prometheus"]
-  failure_callbacks: ["prometheus"]
+  drop_params: true # tolerate provider param differences
+  # Prometheus metrics export — unified callbacks list (replaces the
+  # deprecated success_callbacks / failure_callbacks pair).
+  callbacks:
+    - prometheus
+  json_logs: true
+  request_timeout: 20
+  cache: true
+  cache_params: # set cache params for redis
+    type: redis # type of cache to initialize (options: "local", "redis", "s3", "gcs")
+    # Optional - Redis Settings
+    host: "redis" # The host address for the Redis cache. Required if type is "redis".
+    port: 6379 # The port number for the Redis cache. Required if type is "redis".
+    namespace: "litellm.caching.caching" # namespace for redis cache
+    max_connections: 100
 
-# Optional: pre-seed a model instead of pushing via the backend's UI.
-# model_list: []
+# Optional: pre-seed minimax instead of pushing via the backend's 上游 form.
+# minimax exposes an OpenAI-compatible API, so use the `openai/` prefix with its
+# base URL. Adjust model + api_base to your minimax account, then `docker compose
+# up -d` again. (Or leave commented and add it from the backend UI.)
+#
+# model_list: [] # 留空，通过 API 动态添加

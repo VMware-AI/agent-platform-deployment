@@ -1,0 +1,319 @@
+# dc-standalone 操作手册（运维指南）
+
+本手册覆盖 dc-standalone 的**运维**侧：如何部署、健康检查、更新配置、卸载。
+简明的快速上手在 [README.md](../docker-compose/standalone/README.md)；本文是详细、
+分步骤的参考。
+
+> Tarball 目录结构（`make package-dc-standalone` 产物）：
+>
+> ```
+> agent-platform-dc-standalone-<v>/
+> ├── install.sh, verify.sh, uninstall.sh
+> ├── manifest.yaml, README.md, dc-standalone-operations.<locale>.md  ← 本文件
+> ├── .env.example
+> ├── prometheus.yml.tmpl                ← install.sh 渲染 → ./prometheus.yml
+> ├── config/                              ← litellm-config.yaml（prometheus.yml 不在这里）
+> ├── manifests/docker-compose.yml + init-db.sh
+> └── scripts/preflight.sh + load-images.sh
+> ```
+>
+> 同级目录：`agent-platform-images-<v>/images/images.tar.gz`（离线镜像包）
+
+---
+
+## 1. 用发布包部署（离线）
+
+```bash
+# 在目标主机（Linux 机器，已装 docker）：
+mkdir -p /opt/agent-platform && cd /opt/agent-platform
+
+# 把两个 tar 包解压到同级目录：
+tar -xzf /path/to/agent-platform-images-<v>.tar.gz       # → agent-platform-images-<v>/
+tar -xzf /path/to/agent-platform-dc-standalone-<v>.tar.gz # → agent-platform-dc-standalone-<v>/
+
+cd agent-platform-dc-standalone-<v>
+cp .env.example .env
+
+# （可选）编辑 .env — 见 §3 看哪些变量需要改
+$EDITOR .env
+
+./install.sh
+```
+
+`install.sh` 会按顺序执行：
+
+1. 如果传了 `--env-file` 而文件不存在则报错；否则用内嵌的密钥填充逻辑
+   （等价 `common/scripts/generate-secrets.sh`）从 `.env.example`
+   自动生成 `.env`。
+2. 校验 `EXTERNAL_IP` —— 拒绝 empty / `0.0.0.0` / `localhost` /
+   `127.x.x.x` / `::1`。必须填真实服务器 IP。
+3. 自动生成任何空的密钥：`LITELLM_MASTER_KEY`（`sk-local-<hex>`）、
+   `LITELLM_SALT_KEY`、`POSTGRES_PASSWORD`、`ADMIN_BOOTSTRAP_PASSWORD`
+   （含大小写+数字）、`SECRETS_ENCRYPTION_KEY`（32-byte hex）。
+   操作员已设置的非空值不会被覆盖。`SECRETS_ENCRYPTION_KEY` **同时**
+   镜像到同级 `.secrets_encryption_key` 文件供备份。
+4. 给 `.env` 缺失但 compose 引用的变量填默认值（如 `POSTGRES_USER`、
+   `POSTGRES_DB`），避免 compose 收到空字符串。
+5. 自举 TLS：`${SSL_CERT_PATH:-certs/tls.crt}` /
+   `${SSL_KEY_PATH:-certs/tls.key}`。如果操作员已经放了证书就直接复用，
+   否则生成 365 天的自签名证书，SAN 含 `EXTERNAL_IP`、`127.0.0.1`、
+   `localhost`（让宿主 `curl -k` 也能跑 smoke test）。
+6. 自动填充 `ALLOWED_ORIGINS` —— 空值时设为 `https://${EXTERNAL_IP}`
+   （console 强制 HTTPS，默认端口 443，不带端口后缀）；非空但缺这个
+   URL 就追加。
+7. 跑 `scripts/preflight.sh`（docker、compose 插件、架构、磁盘）。
+8. 如 `manifest.yaml` 里 `images.sha256` 非空，先校验 SHA256，
+   再 `scripts/load-images.sh ../images/images.tar.gz` →
+   `docker load -i`。（源码树模式走 `docker compose pull`。）
+9. **渲染 `prometheus.yml.tmpl` → `prometheus.yml`** 到 install-root
+   顶层 —— 把 `LITELLM_MASTER_KEY` 代入 Bearer 凭据，使 prometheus
+   能抓 litellm 的 `/metrics`。每次 install 都重新渲染，密钥轮换
+   后自动生效。渲染产物已 gitignore + mode 600。
+10. 设置 `CONFIG_DIR=<install-root>/config` 让 compose 卷路径指向
+    tarball 自带的 `config/`（而不是源码树的 `../../common`），
+    再 `docker compose -f manifests/docker-compose.yml --env-file .env
+    -p agent-platform up -d`。
+11. `./verify.sh` —— smoke test，**7 个容器** + **5 个 HTTP 探针** +
+    prometheus 抓取状态（包含 grafana、litellm、self）。
+
+**预计耗时**：60–120 秒（取决于 docker 缓存冷热，包含首次 postgres
+初始化和后端迁移）。
+
+---
+
+## 2. 从源码树部署（在线）
+
+```bash
+git clone <repo>
+cd agent_platform-deployment/docker-compose/standalone
+./install.sh
+```
+
+`install.sh` 会自动检测布局 —— 流程和 §1 一样，但有这些区别：
+
+- 在源码树下执行；compose 文件里 `${CONFIG_DIR:-../../common}`
+  默认值解析到 `<repo>/common/`（这个 layout 下是对的）。
+- 走 `docker compose pull`，不走 `load-images.sh`；直接从镜像仓库
+  拉取。需要出口网络能访问 `quay.io/vmware-ai/*` 和
+  `quay.io/agent-platform-*`。
+- 末尾会调 `./verify.sh`，所以 smoke test 摘要和 §1 一致。
+
+---
+
+## 3. 从其他机器用浏览器访问
+
+服务对外绑定按用途分两类（默认）：
+
+| 服务 | 主机绑定 | 容器内端口 | 备注 |
+|---|---|---|---|
+| console | `${BIND_IP:-0.0.0.0}:${CONSOLE_PORT}` → EXTERNAL_IP 侧 | 443 (HTTPS) | console 强制 HTTPS；CONSOLE_PORT 默认 443 |
+| backend | `127.0.0.1:${BACKEND_PORT:-8080}` | 8080 | 仅回环 —— 由 console 反代 |
+| litellm | `127.0.0.1:4000` | 4000 | 仅回环 —— 同 backend |
+| prometheus | `${BIND_IP:-0.0.0.0}:9090` | 9090 | 暴露出来便于临时查看抓取状态 |
+| grafana | `${BIND_IP:-0.0.0.0}:3000` | 3000 | 暴露出来便于看仪表盘 |
+
+1. **`EXTERNAL_IP`** —— 必填，浏览器 URL 里写的 IP。`.env.example`
+   留空，`install.sh` 拒绝 empty / `0.0.0.0` / `localhost` /
+   `127.x.x.x` / `::1`：
+   ```bash
+   EXTERNAL_IP=192.168.1.42   # 只在这张网卡上对外服务 UI
+   ```
+2. **`CONSOLE_PORT`** —— 映射到 console :443（HTTPS）的主机端口，
+   默认 443。Linux 上 1024 以下端口需要 root 或
+   `CAP_NET_BIND_SERVICE`，可改：
+   ```bash
+   CONSOLE_PORT=8443
+   ```
+   然后访问 `https://<EXTERNAL_IP>:8443/`（不是 `:443`）。
+3. **`BIND_IP`** —— 独立于 `EXTERNAL_IP` 控制监听网卡。
+   默认 `0.0.0.0`。需要让 console/grafana/prometheus **只**绑特定
+   NIC 时设置（例如双网卡服务器、`EXTERNAL_IP` 和实际监听 NIC 是
+   不同网段）。
+4. **`ALLOWED_ORIGINS`** 由 `install.sh` 自动管理 —— 空值设为
+   `https://${EXTERNAL_IP}`；非空但缺这个 URL 就追加。通常不需要
+   手动改。
+
+**应用改动**：
+
+```bash
+./install.sh up                                # 两种模式都能用 —— 重新跑 up -d
+# 或者（源码树，等价）：
+docker compose -p agent-platform up -d
+```
+
+只改 `ALLOWED_ORIGINS` 的话，重启后端就够了：
+
+```bash
+docker compose -p agent-platform restart backend
+```
+
+---
+
+## 4. 健康检查
+
+`verify.sh` 会跑 7 个命名容器 + 5 个 HTTP 探针 + 1 个 prometheus 抓取状态
+断言。每个都应当静默成功（exit 0、无输出）。下面的命令是 `verify.sh`
+跑过的同一组检查。
+
+```bash
+# 容器层面（不走网络）
+docker compose -p agent-platform ps   # 7 个都应 running / healthy：
+                                       # litellm, postgres, redis,
+                                       # litellm-prometheus,
+                                       # agent-platform-backend,
+                                       # agent-platform-console, grafana
+
+# HTTP 探针
+curl -fsS http://localhost:4000/health/liveliness                    # litellm
+# prom + console + grafana 绑在 EXTERNAL_IP 侧 —— 用这个 IP，别用回环：
+PROM_HOST="${EXTERNAL_IP:-127.0.0.1}"
+curl -fsS "http://${PROM_HOST}:9090/-/ready"                          # prometheus
+# prom 必须真正在抓 litellm（Bearer 凭据来自渲染的 prometheus.yml）。
+# 应有 ≥2 个 active up-target（litellm + self）。
+curl -fsS "http://${PROM_HOST}:9090/api/v1/targets?state=active" \
+  | grep '"health":"up"'
+curl -fsS "http://localhost:${BACKEND_PORT:-8080}/healthz"             # backend
+curl -fsS "https://${PROM_HOST}:${CONSOLE_PORT:-443}/"                # console SPA
+# 容器内 reach 一次（捕获 Mac/OrbStack 上宿主机 EXTERNAL_IP 偶发不能
+# 到达、但容器其实正常的场景）：
+docker exec grafana wget -qO- --timeout=3 \
+  "http://console:${CONSOLE_PORT:-443}/"
+curl -fsS "http://${PROM_HOST}:3000/api/health"                       # grafana
+
+# 端到端 GraphQL（浏览器 → console → 后端）—— CONSOLE_PORT 通了再做：
+curl -fsS -X POST "http://localhost:${BACKEND_PORT:-8080}/query" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"{ __typename }"}'
+# 应该返回 JSON: "data": {"__typename": "Query"}
+
+# 一键 smoke test（install.sh 也会跑）
+./verify.sh
+```
+
+---
+
+## 5. 更新配置
+
+| 配置项 | 控制什么 | 重载方式 |
+|---|---|---|
+| `EXTERNAL_IP`, `BIND_IP` | console/grafana/prometheus 绑定的网卡 | `docker compose up -d`（重建容器，应用新端口绑定） |
+| `CONSOLE_PORT` | 映射到 console :443（HTTPS）的主机端口 | `docker compose up -d` |
+| `BACKEND_PORT` | 映射到 backend :8080（回环）的主机端口 | `docker compose up -d` |
+| `ALLOWED_ORIGINS` | backend CORS 白名单 | `docker compose restart backend` |
+| `ADMIN_BOOTSTRAP_PASSWORD` | 管理员登录 | `docker compose restart backend` |
+| `LITELLM_RECONCILE_*`、`POOL_SYNC_*`、`DB_MAX_*`、`SECRETS_AUDIT_ENABLED`、`SECRETS_ROTATION_INTERVAL_SECONDS` | 后端运行时调优 | `docker compose restart backend` |
+| `LITELLM_MASTER_KEY`、`LITELLM_SALT_KEY` | litellm admin API | `docker compose restart litellm`（并重跑引用过旧 key 的缓存配置） |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | 数据库身份 | **不支持热更新** —— 需要重新安装 |
+| `IMAGE_REGISTRY` | 把全栈镜像切换到私有仓库 | `docker compose pull && docker compose up -d` |
+| `LITELLM_IMAGE` / `BACKEND_IMAGE` / `CONSOLE_IMAGE` / `POSTGRES_IMAGE` / `REDIS_IMAGE` / `PROMETHEUS_IMAGE` / `GRAFANA_IMAGE` | 各服务的镜像 tag | `docker compose pull && docker compose up -d` |
+
+任何改动后，重新跑 `./verify.sh`。
+
+---
+
+## 6. 日志与排障
+
+```bash
+# 单个服务 tail
+docker compose -p agent-platform logs -f --tail=100 backend
+docker compose -p agent-platform logs -f --tail=100 litellm
+docker compose -p agent-platform logs -f --tail=100 console
+
+# 全部一起 tail
+docker compose -p agent-platform logs -f --tail=50
+
+# 进容器 shell
+docker compose -p agent-platform exec backend sh
+docker compose -p agent-platform exec postgres psql -U agentplatform_user agentplatform
+
+# 查看 compose 状态
+docker compose -p agent-platform ps -a
+docker compose -p agent-platform top backend
+```
+
+常见故障与首选排查位置：
+
+| 现象 | 第一手排查 |
+|---|---|
+| console `/query` 返 502 | `docker compose logs backend`（多半是迁移或 DB 连接问题） |
+| 浏览器 console 报 CORS 错误 | `.env` 里 `ALLOWED_ORIGINS` 不含 `https://${EXTERNAL_IP}`（install.sh 自动管） |
+| backend 起不来 | `docker compose logs backend`（多半是 `DATABASE_URL` 或 `SECRETS_ENCRYPTION_KEY` 问题） |
+| console 报 HTTPS 证书警告 | 正常 —— 自签名证书。要消可以预置自己的证书到 `SSL_CERT_PATH` / `SSL_KEY_PATH`。 |
+| litellm `/key/generate` 返 500 | `docker compose logs litellm`（DB schema 未迁移 —— 首次启动约需 10s） |
+| prometheus 抓取返 502 | `docker compose logs litellm-prometheus`（`prometheus.yml` 语法错 —— 每次 install 由 `prometheus.yml.tmpl` 重新渲染） |
+
+---
+
+## 7. 停 / 清 / 卸载 对比
+
+| 命令 | 容器 | 数据卷（pg_data, redis_data, litellm_prom_data, grafana_data） | `.env`, `.secrets_encryption_key` |
+|---|---|---|---|
+| `./uninstall.sh` | 删除 | **保留**（DB 还在） | 保留 |
+| `./uninstall.sh --purge` | 删除 | **清空**（compose `down -v`） | 保留 |
+| `rm -f .env .secrets_encryption_key` | — | — | 清空 |
+| `./install.sh down` | 删除 | 保留 | 保留 |
+| `./install.sh clean` | 删除 | 清空 | 保留 |
+| `rm -rf <install-root>` | — | — | 全部清空 |
+
+注意事项：
+
+- 数据卷在 docker 的命名卷存储里，不在你的 install-root 目录中。
+  `./uninstall.sh --purge` 只能在 compose 用 `docker compose down -v`
+  创建了卷的情况下才会清掉；如果你把 `pg_data` 改成了宿主机 bind mount，
+  得手动 `rm -rf`。
+- `.secrets_encryption_key` **任何**卸载脚本都不会删 —— 这是故意的，
+  因为丢了它会让 `platform_secrets` 里所有加密凭证变成无法解密的死数据。
+  卸载前请先备份。
+- 7 个 docker 镜像（~3 GB —— litellm / postgres / redis / prometheus /
+  backend / console / grafana）在卸载后会留在 docker image cache 里。
+  要回收磁盘：`docker image prune -a`（注意：这会清掉**所有**未被使用的
+  镜像，不只是我们的）。
+
+---
+
+## 8. 重装 / 升级
+
+保留数据，升级到新版本：
+
+1. `./uninstall.sh`（不带 `--purge`，保留数据卷）。
+2. 用新 tarball 替换 install-root 目录。
+3. **从备份恢复 `.env` 和 `.secrets_encryption_key`**，否则让 `install.sh`
+   生成新的（这会让所有加密凭证失效，因为新 `SECRETS_ENCRYPTION_KEY` 跟
+   DB 里旧的对不上）。
+4. `cd <new-install-root> && ./install.sh`。
+
+只升级镜像（不改 compose）：
+
+```bash
+docker compose -p agent-platform pull
+docker compose -p agent-platform up -d
+```
+
+---
+
+## 9. 部署完成后的文件系统布局
+
+```
+<install-root>/                           # 由 tarball 解压得到
+├── .env                                  # install.sh 创建（或先 `cp .env.example .env`）
+├── .secrets_encryption_key               # install.sh 创建（SECRETS_ENCRYPTION_KEY 的镜像备份）
+├── certs/tls.crt + tls.key               # SSL_CERT_PATH/SSL_KEY_PATH 没设时由 install.sh 创建
+├── install.sh, verify.sh, uninstall.sh
+├── README.md, dc-standalone-operations.md
+├── manifest.yaml
+├── prometheus.yml.tmpl                   # 渲染前的源模板
+├── prometheus.yml                        # 渲染后产物；gitignored；mode 600
+├── config/
+│   └── litellm-config.yaml
+├── manifests/
+│   ├── docker-compose.yml
+│   └── init-db.sh
+└── scripts/…
+
+# Docker 状态（不在 <install-root> 里）：
+docker volume ls | grep agent-platform
+  agent-platform_pg_data
+  agent-platform_redis_data
+  agent-platform_litellm_prom_data
+  agent-platform_grafana_data
+```
