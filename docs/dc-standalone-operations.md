@@ -137,6 +137,18 @@ Decide the listen interface with these knobs:
    `https://${EXTERNAL_IP}` if empty; appended if non-empty but missing
    that URL. You usually don't need to touch it.
 
+**First login** — after a successful install, the `install.sh` banner prints
+the console URL and bootstrap credentials:
+
+- URL: `https://${EXTERNAL_IP}:${CONSOLE_PORT:-443}/`
+- Username: `admin@platform.local`
+- Password: `${ADMIN_BOOTSTRAP_PASSWORD}` — auto-generated on first run if
+  you didn't set one in `.env`. Read the current value with
+  `grep ^ADMIN_BOOTSTRAP_PASSWORD .env`.
+- Self-signed cert → browser will warn on first visit; click *Advanced →
+  Proceed*, or replace `SSL_CERT_PATH` / `SSL_KEY_PATH` with your own cert
+  (e.g. Let's Encrypt) and re-run `./install.sh up` to silence it permanently.
+
 **Re-apply** the changes:
 
 ```bash

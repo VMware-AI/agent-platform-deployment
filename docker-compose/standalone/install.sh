@@ -39,12 +39,13 @@ ACTION="up"
 ENV_FILE=""
 SKIP_IMAGE_LOAD=0
 IMAGES_GZ=""
+IMAGES_GZ_OVERRIDE=0
 for arg in "$@"; do
   case "${arg}" in
     up|down|clean|status) ACTION="${arg}" ;;
     --skip-image-load)     SKIP_IMAGE_LOAD=1 ;;
     --env-file=*)          ENV_FILE="${arg#*=}" ;;
-    --images=*)            IMAGES_GZ="${arg#*=}" ;;
+    --images=*)            IMAGES_GZ="${arg#*=}" ; IMAGES_GZ_OVERRIDE=1 ;;
     -h|--help)
       sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' | tr -d '\r'
       exit 0 ;;
@@ -319,39 +320,58 @@ ensure_tls_cert() {
     echo ">>> TLS cert+key present (using as-is):"
     echo "      cert: ${cert_file}"
     echo "      key:  ${key_file}"
-    return 0
-  fi
-
-  if ! command -v openssl >/dev/null 2>&1; then
-    echo "ERROR: openssl not found — required for self-signed cert generation" >&2
-    echo "       install openssl, or pre-place your own cert at SSL_CERT_PATH" >&2
-    exit 1
-  fi
-
-  # EXTERNAL_IP can be an IPv4 literal or a DNS hostname; the SAN must use
-  # the matching type (IP: vs DNS:) or Chrome/Firefox/Safari all reject.
-  # localhost / 127.0.0.1 are always added so curl -k from the host works
-  # for smoke tests.
-  local san
-  if [[ "${EXTERNAL_IP}" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-    san="IP:${EXTERNAL_IP},IP:127.0.0.1,DNS:localhost"
   else
-    san="DNS:${EXTERNAL_IP},DNS:localhost,IP:127.0.0.1"
+    if ! command -v openssl >/dev/null 2>&1; then
+      echo "ERROR: openssl not found — required for self-signed cert generation" >&2
+      echo "       install openssl, or pre-place your own cert at SSL_CERT_PATH" >&2
+      exit 1
+    fi
+
+    # EXTERNAL_IP can be an IPv4 literal or a DNS hostname; the SAN must use
+    # the matching type (IP: vs DNS:) or Chrome/Firefox/Safari all reject.
+    # localhost / 127.0.0.1 are always added so curl -k from the host works
+    # for smoke tests.
+    local san
+    if [[ "${EXTERNAL_IP}" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+      san="IP:${EXTERNAL_IP},IP:127.0.0.1,DNS:localhost"
+    else
+      san="DNS:${EXTERNAL_IP},DNS:localhost,IP:127.0.0.1"
+    fi
+
+    echo ">>> TLS cert missing — generating self-signed for EXTERNAL_IP=${EXTERNAL_IP}"
+    (umask 077 && openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+      -keyout "${key_file}" \
+      -out    "${cert_file}" \
+      -subj   "/CN=${EXTERNAL_IP}" \
+      -addext "subjectAltName=${san}" >/dev/null 2>&1)
+    chmod 600 "${key_file}"
+    echo ">>> self-signed cert written:"
+    echo "      cert: ${cert_file}"
+    echo "      key:  ${key_file}"
+    echo "      SAN:  ${san}"
+    echo "      (browsers will warn on first visit — expected for self-signed;"
+    echo "       pre-place your own cert at SSL_CERT_PATH/SSL_KEY_PATH to silence)"
   fi
 
-  echo ">>> TLS cert missing — generating self-signed for EXTERNAL_IP=${EXTERNAL_IP}"
-  (umask 077 && openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
-    -keyout "${key_file}" \
-    -out    "${cert_file}" \
-    -subj   "/CN=${EXTERNAL_IP}" \
-    -addext "subjectAltName=${san}" >/dev/null 2>&1)
-  chmod 600 "${key_file}"
-  echo ">>> self-signed cert written:"
-  echo "      cert: ${cert_file}"
-  echo "      key:  ${key_file}"
-  echo "      SAN:  ${san}"
-  echo "      (browsers will warn on first visit — expected for self-signed;"
-  echo "       pre-place your own cert at SSL_CERT_PATH/SSL_KEY_PATH to silence)"
+  # docker-compose.yml bind-mounts `${SSL_CERT_PATH}` and `${SSL_KEY_PATH}`
+  # verbatim as the HOST-side source paths. Relative paths in those env vars
+  # resolve relative to the compose file (= ${SCRIPT_DIR}/manifests/), not
+  # the install script. To keep the operator's UX ("just edit EXTERNAL_IP")
+  # without making them think about compose-relative paths, also stage the
+  # certs into manifests/ (compose file dir) and rewrite the .env vars to
+  # point there. Absolute paths in the .env are left untouched.
+  if [[ "${cert_file}" != /* ]]; then
+    local staged_cert="${SCRIPT_DIR}/manifests/$(basename "${cert_file}")"
+    local staged_key="${SCRIPT_DIR}/manifests/$(basename "${key_file}")"
+    cp "${cert_file}" "${staged_cert}"
+    cp "${key_file}" "${staged_key}"
+    chmod 600 "${staged_key}"
+    set_env_var "SSL_CERT_PATH" "${staged_cert}" "${ENV_FILE}"
+    set_env_var "SSL_KEY_PATH"  "${staged_key}"  "${ENV_FILE}"
+    SSL_CERT_PATH="${staged_cert}"
+    SSL_KEY_PATH="${staged_key}"
+    echo ">>> staged certs into manifests/ and updated SSL_CERT_PATH/SSL_KEY_PATH in .env"
+  fi
 }
 ensure_tls_cert
 
@@ -394,10 +414,16 @@ if [[ ${SKIP_IMAGE_LOAD} -eq 0 ]]; then
         echo "       extract agent-platform-images-<v>.tar.gz as a sibling, OR pass --images=<path>" >&2
         exit 1
       }
-      # Optional SHA256 verification against manifest.yaml
+      # Optional SHA256 verification against manifest.yaml. The check is
+      # skipped when the expected sha is empty (single-arch / no per-arch
+      # binding), when the operator explicitly opts out via SKIP_SHA_CHECK=1,
+      # OR when the IMAGES_GZ was overridden via --images= (per-arch bundle
+      # path: the operator already picked the matching arch tarball; sha is
+      # then verified by load-images.sh against SHA256SUMS next to the bundle).
       expected_sha="$(awk '/^  sha256:[[:space:]]*/ { sub(/^  sha256:[[:space:]]*/, ""); print; exit }' \
                         "${SCRIPT_DIR}/manifest.yaml" 2>/dev/null || true)"
-      if [[ -n "${expected_sha}" && "${expected_sha}" != '""' && "${expected_sha}" != "<auto>" ]]; then
+      if [[ -n "${expected_sha}" && "${expected_sha}" != '""' && "${expected_sha}" != "<auto>" \
+            && "${IMAGES_GZ_OVERRIDE:-0}" != "1" ]]; then
         actual_sha="$(sha256sum "${IMAGES_GZ}" | awk '{print $1}')"
         if [[ "${actual_sha}" != "${expected_sha}" ]]; then
           echo "ERROR: image bundle SHA256 mismatch" >&2
@@ -418,26 +444,29 @@ if [[ ${SKIP_IMAGE_LOAD} -eq 0 ]]; then
 fi
 
 # ---------- render prometheus.yml from template ----------
-# Render ${SCRIPT_DIR}/prometheus.yml.tmpl → ${SCRIPT_DIR}/prometheus.yml by
-# substituting <LITELLM_API_KEY> with the same LITELLM_MASTER_KEY that gets
-# injected into the litellm container (so prometheus's bearer token matches
-# litellm's expectation and the litellm-proxy target reports UP). Re-renders
-# on every install so a rotated key is picked up automatically.
+# Render ${SCRIPT_DIR}/prometheus.yml.tmpl → ${SCRIPT_DIR}/manifests/prometheus.yml
+# (compose file dir, so the bind-mount `./prometheus.yml` in docker-compose.yml
+# resolves correctly). Substitute <LITELLM_API_KEY> with the same
+# LITELLM_MASTER_KEY that gets injected into the litellm container (so
+# prometheus's bearer token matches litellm's expectation and the litellm-proxy
+# target reports UP). Re-renders on every install so a rotated key is picked
+# up automatically. The rendered file is gitignored + mode 600.
 PROM_TEMPLATE="${SCRIPT_DIR}/prometheus.yml.tmpl"
+PROM_OUT="${SCRIPT_DIR}/manifests/prometheus.yml"
 if [[ -f "${PROM_TEMPLATE}" ]]; then
   if [[ -z "${LITELLM_MASTER_KEY:-}" ]]; then
     echo "ERROR: LITELLM_MASTER_KEY is empty — cannot render prometheus.yml." >&2
     echo "       (ensure_secret should have generated one above; if not, set it in .env)" >&2
     exit 1
   fi
-  sed "s|<LITELLM_API_KEY>|${LITELLM_MASTER_KEY}|g" "${PROM_TEMPLATE}" > "${SCRIPT_DIR}/prometheus.yml"
-  echo ">>> rendered prometheus.yml.tmpl → prometheus.yml (LITELLM_API_KEY substituted)"
+  sed "s|<LITELLM_API_KEY>|${LITELLM_MASTER_KEY}|g" "${PROM_TEMPLATE}" > "${PROM_OUT}"
+  echo ">>> rendered prometheus.yml.tmpl → manifests/prometheus.yml (LITELLM_API_KEY substituted)"
 else
   echo "ERROR: ${PROM_TEMPLATE} not found" >&2
   echo "       (Makefile should package prometheus.yml.tmpl alongside the tarball)" >&2
   exit 1
 fi
-chmod 600 "${SCRIPT_DIR}/prometheus.yml"   # contains the master key
+chmod 600 "${PROM_OUT}"   # contains the master key
 
 # ---------- apply ----------
 # CONFIG_DIR: explicit export only in tarball mode (where the in-tarball
@@ -498,9 +527,7 @@ cat <<EOF
      GraphQL:                 http://localhost:${BACKEND_PORT_VAL}/query
      Playground:              http://localhost:${BACKEND_PORT_VAL}/
      admin user:              admin
-     admin password:          $(awk -F= '$1=="ADMIN_BOOTSTRAP_PASSWORD"{v=$2; gsub(/^ +| +$/,"",v); exit length(v)==0?0:1}' .env \
-                                  && echo '(set in .env — view with: grep ^ADMIN_BOOTSTRAP_PASSWORD .env)' \
-                                  || echo '(blank → binary dev default + forced first-login change; set ADMIN_BOOTSTRAP_PASSWORD in .env to pin one)')
+     admin password:          ${ADMIN_BOOTSTRAP_PASSWORD}
 
    LiteLLM (data plane — loopback only):      http://localhost:4000
      master key:              $(awk -F= '$1=="LITELLM_MASTER_KEY"{print $2; exit}' .env)
@@ -515,6 +542,13 @@ cat <<EOF
               the console above — otherwise the backend will reject /query
               requests with a CORS error. Set it to:
               ALLOWED_ORIGINS=http://${BANNER_IP}:${CONSOLE_PORT_VAL},http://localhost:${CONSOLE_PORT_VAL}
+
+ Console access — open in your browser:
+   URL:               https://${BANNER_IP}:${CONSOLE_PORT_VAL}/
+   Username:          admin@platform.local
+   Password:          ${ADMIN_BOOTSTRAP_PASSWORD}
+   (self-signed cert → browser will warn on first visit; click through,
+    or pre-place your own cert at SSL_CERT_PATH/SSL_KEY_PATH to silence)
 
  Add an upstream from the UI (or GraphQL):
    model=openai/MiniMax-Text-01  api_base=https://api.minimaxi.com/v1  apiKey=<your minimax key>

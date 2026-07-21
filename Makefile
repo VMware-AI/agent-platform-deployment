@@ -32,18 +32,20 @@ ARCH            ?= linux/amd64
 DIST_DIR        := dist
 
 # Per-flavor release directories (staging trees that get tarred up).
-RELEASE_DIR_IMAGES         := $(DIST_DIR)/agent-platform-images-$(VERSION)
+# The image bundle is per-arch (see below), so no single RELEASE_DIR_IMAGES.
 RELEASE_DIR_DC_STANDALONE   := $(DIST_DIR)/agent-platform-dc-standalone-$(VERSION)
 RELEASE_DIR_DC_DISTRIBUTION := $(DIST_DIR)/agent-platform-dc-distribution-$(VERSION)
 RELEASE_DIR_K8S_STANDALONE  := $(DIST_DIR)/agent-platform-k8s-standalone-$(VERSION)
 RELEASE_DIR_K8S_HA          := $(DIST_DIR)/agent-platform-k8s-ha-$(VERSION)
 
 # Final tarball paths.
-IMAGES_TARBALL         := $(DIST_DIR)/agent-platform-images-$(VERSION).tar.gz
 DC_STANDALONE_TARBALL  := $(DIST_DIR)/agent-platform-dc-standalone-$(VERSION).tar.gz
 DC_DISTRIBUTION_TARBALL:= $(DIST_DIR)/agent-platform-dc-distribution-$(VERSION).tar.gz
 K8S_STANDALONE_TARBALL  := $(DIST_DIR)/agent-platform-k8s-standalone-$(VERSION).tar.gz
 K8S_HA_TARBALL          := $(DIST_DIR)/agent-platform-k8s-ha-$(VERSION).tar.gz
+
+# Image bundle staging prefix (per-arch dirs are RELEASE_DIR_IMAGES-<arch>).
+RELEASE_DIR_IMAGES_PREFIX := $(DIST_DIR)/agent-platform-images-$(VERSION)
 
 COMMON_SCRIPTS   := common/scripts
 COMMON_CONFIG    := common
@@ -52,45 +54,41 @@ COMMON_CONFIG    := common
 HELM_CHART_K8S_STANDALONE := k8s/standalone/manifests/helm
 HELM_CHART_K8S_HA         := k8s/ha/manifests/helm
 
-.PHONY: help package package-images package-dc-standalone package-dc-distribution \
+.PHONY: help package package-images package-images-amd64 package-images-arm64 \
+        package-dc-standalone package-dc-distribution \
         package-k8s-standalone package-k8s-ha package-all verify lint lint-shell \
         clean tree render-standalone render-ha test
 
 # ---------- default ----------
 help:           ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "; printf "Usage:\n  make \033[36m<target>\033[0m\n\nTargets:\n"} \
-		/^[a-zA-Z_-]+:.*?## / {printf "  \033[36m%-26s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+		/^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[36m%-26s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 # ---------- top-level build ----------
-package: package-images package-dc-standalone package-dc-distribution package-k8s-standalone package-k8s-ha ## Build all 5 release tarballs (alias for package-all)
-	@echo ">>> all 5 tarballs in $(DIST_DIR)/"
+package: package-images package-dc-standalone package-dc-distribution package-k8s-standalone package-k8s-ha ## Build all release tarballs (alias for package-all)
+	@echo ">>> all tarballs in $(DIST_DIR)/"
 	@ls -1 $(DIST_DIR)/*.tar.gz
 
-package-all: package-images package-dc-standalone package-dc-distribution package-k8s-standalone package-k8s-ha ## Build all 5 release tarballs
+package-all: package-images package-dc-standalone package-dc-distribution package-k8s-standalone package-k8s-ha ## Build all release tarballs
 
-package-images: ## Build the offline image bundle (docker save -o ... | gzip)
-	@echo ">>> building offline image bundle (arch=$(ARCH))"
-	@mkdir -p $(RELEASE_DIR_IMAGES)/images
-	@bash -c 'set -euo pipefail; \
-		if [[ ! -s origin-images-list.txt ]]; then \
-			echo "ERROR: origin-images-list.txt is empty or missing"; exit 1; \
-		fi; \
-		IMAGES=( ); \
-		while IFS= read -r line || [[ -n "$$line" ]]; do \
-			[[ -z "$$line" || "$$line" == \#* ]] && continue; \
-			IMAGES+=( "$$line" ); \
-		done < origin-images-list.txt; \
-		echo "    pulling (arch=$(ARCH)):"; printf "      %s\n" "$${IMAGES[@]}"; \
-		docker pull --platform=$(ARCH) "$${IMAGES[@]}"; \
-		echo "    saving to $(RELEASE_DIR_IMAGES)/images/images.tar"; \
-		docker save -o $(RELEASE_DIR_IMAGES)/images/images.tar "$${IMAGES[@]}"; \
-		gzip -f $(RELEASE_DIR_IMAGES)/images/images.tar; \
-		(cd $(RELEASE_DIR_IMAGES)/images && sha256sum images.tar.gz > SHA256SUMS); \
-		SHA=$$(awk "{print \$$1}" $(RELEASE_DIR_IMAGES)/images/SHA256SUMS); \
-		sed -i.bak "s|^  sha256:.*|  sha256: \"$$SHA\"|" $(RELEASE_DIR_IMAGES)/manifest.yaml; \
-		rm -f $(RELEASE_DIR_IMAGES)/manifest.yaml.bak; \
-		echo ">>> images tarball: $(IMAGES_TARBALL)  (sha256=$$SHA)"; \
-		cd $(DIST_DIR) && tar -czf agent-platform-images-$(VERSION).tar.gz agent-platform-images-$(VERSION)'
+# ---------- offline image bundles (per-arch) ----------
+# Two arch-specific bundles are produced, one per target host architecture.
+# On the target machine, extract the bundle matching `uname -m` (amd64 → x86_64,
+# arm64 → aarch64) and pass `--images=<path-to-images/images.tar.gz>` to
+# install.sh, OR extract into a sibling dir and rename/point at it.
+#
+# `package-images` is the wrapper that builds both arches sequentially.
+package-images-amd64: ## Build the linux/amd64 offline image bundle
+	@bash $(COMMON_SCRIPTS)/build-images.sh linux/amd64 \
+		$(RELEASE_DIR_IMAGES_PREFIX)-amd64 $(VERSION)
+
+package-images-arm64: ## Build the linux/arm64 offline image bundle
+	@bash $(COMMON_SCRIPTS)/build-images.sh linux/arm64 \
+		$(RELEASE_DIR_IMAGES_PREFIX)-arm64 $(VERSION)
+
+package-images: package-images-amd64 package-images-arm64 ## Build both per-arch offline image bundles
+	@echo ">>> both per-arch image bundles in $(DIST_DIR)/"
+	@ls -1 $(RELEASE_DIR_IMAGES_PREFIX)-*.tar.gz 2>/dev/null || true
 
 # ----- dc-standalone -----
 # Per-flavor dir is the canonical source of its scripts + manifest + .env.example

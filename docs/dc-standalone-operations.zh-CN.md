@@ -133,6 +133,17 @@ cd agent_platform-deployment/docker-compose/standalone
    `https://${EXTERNAL_IP}`；非空但缺这个 URL 就追加。通常不需要
    手动改。
 
+**首次登录** —— 安装成功后，`install.sh` 末尾 banner 会打印 console
+URL 和初始登录凭据：
+
+- URL：`https://${EXTERNAL_IP}:${CONSOLE_PORT:-443}/`
+- 用户名：`admin@platform.local`
+- 密码：`${ADMIN_BOOTSTRAP_PASSWORD}` —— 首次运行时若 `.env` 没设
+  就自动生成。查看当前值：`grep ^ADMIN_BOOTSTRAP_PASSWORD .env`。
+- 自签名证书 → 浏览器首次访问会告警，点 *高级 → 继续访问* 即可。
+  要永久消除，把 `SSL_CERT_PATH` / `SSL_KEY_PATH` 换成自己的证书
+  （比如 Let's Encrypt），重跑 `./install.sh up`。
+
 **应用改动**：
 
 ```bash

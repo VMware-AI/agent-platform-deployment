@@ -54,10 +54,12 @@ check_http "http://localhost:${BACKEND_PORT:-8080}/healthz" "backend liveness (/
 check_http "http://${PROM_HOST}:${CONSOLE_PORT:-80}/"    "console reachable (EXTERNAL_IP)"
 # Also test console from inside the docker network (avoids Mac/OrbStack
 # quirks where a specific EXTERNAL_IP bind may not be reachable from host
-# even when the container is up). If the in-network curl fails, the console
-# itself is broken regardless of host networking.
-if docker exec grafana wget -qO- --timeout=3 \
-     "http://console:${CONSOLE_PORT:-80}/" >/dev/null 2>&1; then
+# even when the container is up). The console is HTTPS-only (SSL_REDIRECT
+# forces http→https on :80), so the in-network probe must follow the
+# redirect AND skip cert verification (self-signed cert). Use curl -k -L
+# instead of wget (busybox wget has no insecure flag).
+if docker exec grafana curl -ksS -L -o /dev/null -w '%{http_code}' \
+     --max-time 5 "http://console:${CONSOLE_PORT:-80}/" 2>/dev/null | grep -q '^200$'; then
   echo "  ✓ console reachable in docker network"
 else
   echo "  ✗ console NOT reachable in docker network"

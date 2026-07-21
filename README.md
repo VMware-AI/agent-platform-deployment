@@ -97,29 +97,40 @@ from a single source tree.
 
 ```bash
 make help                       # list all targets
-make package-images             # build images tarball (needs docker)
-make package-dc-standalone      # build dc-standalone self-contained tarball
-make package-dc-distribution    # build dc-distribution self-contained tarball
-make package-k8s-standalone     # build k8s-standalone self-contained tarball (helm-based)
-make package-k8s-ha             # build k8s-ha self-contained tarball (helm-based)
-make package-all                # build all 5 tarballs
-make clean                      # rm -rf dist/ and /tmp/render
+make package-images-amd64      # build linux/amd64 offline image bundle
+make package-images-arm64      # build linux/arm64 offline image bundle
+make package-images            # build BOTH per-arch offline image bundles
+make package-dc-standalone     # build dc-standalone self-contained tarball
+make package-dc-distribution   # build dc-distribution self-contained tarball
+make package-k8s-standalone    # build k8s-standalone self-contained tarball (helm-based)
+make package-k8s-ha            # build k8s-ha self-contained tarball (helm-based)
+make package-all               # build all 6 tarballs (2 image bundles + 4 flavors)
+make clean                     # rm -rf dist/ and /tmp/render
 ```
 
 Each per-flavor tarball is **fully self-contained**: extract → `cp .env.example .env`
-→ edit → `./install.sh`. The image bundle is discovered automatically as
-a sibling (`../images/images.tar.gz`).
+→ edit → `./install.sh`. The image bundle is shipped as **two per-arch
+tarballs** (`...-amd64.tar.gz` and `...-arm64.tar.gz`); on the target host
+extract the one matching `uname -m` and pass `--images=<path>` to install.sh.
 
 ## Install on a target machine
 
-Extract the per-flavor tarball + the images tarball as siblings:
+Pick the image bundle matching the target host's arch (amd64 = x86_64,
+arm64 = aarch64), extract it as a sibling of the flavor tarball, and pass
+`--images=` to install.sh so it loads from the right arch:
 
 ```bash
-tar -xzf agent-platform-images-<ver>.tar.gz          # → ./images/
-tar -xzf agent-platform-k8s-standalone-<ver>.tar.gz  # → ./k8s-standalone/  (or dc-* / k8s-ha)
+# Pick by host arch.
+case "$(uname -m)" in
+  x86_64)  IMG_ARCH=amd64 ;;
+  aarch64|arm64) IMG_ARCH=arm64 ;;
+esac
+
+tar -xzf "agent-platform-images-<ver>-${IMG_ARCH}.tar.gz"        # → ./agent-platform-images-<ver>-amd64/
+tar -xzf agent-platform-k8s-standalone-<ver>.tar.gz              # → ./k8s-standalone/
 cd k8s-standalone
 cp .env.example .env
-./install.sh
+./install.sh --images="../agent-platform-images-<ver>-${IMG_ARCH}/images/images.tar.gz"
 ```
 
 `install.sh` flags:

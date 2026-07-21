@@ -6,8 +6,10 @@ flavor: dc-standalone
 version: 0.0.0          # overwritten by Makefile (git describe)
 
 # Where to find the offline image bundle. install.sh looks for this path
-# relative to itself (../images/images.tar.gz) so the operator just needs to
-# extract both tarballs as siblings.
+# relative to itself (../images/images.tar.gz by default, OR --images=<path>).
+# Per-arch bundles live in agent-platform-images-<v>-<arch>/ subdirs — extract
+# the matching arch tarball alongside the flavor tarball and pass --images=
+# explicitly.
 images:
   bundle: ../images/images.tar.gz
   sha256: ""             # overwritten by Makefile after `docker save | gzip`
