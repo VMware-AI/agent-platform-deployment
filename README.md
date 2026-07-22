@@ -39,17 +39,17 @@ from a single source tree.
 ├── docker-compose/
 │   ├── README.md
 │   ├── standalone/                  # dc-standalone — fully self-contained per-flavor dir
-│   │   ├── docker-compose.yml       #   - manifest.yaml, .env.example, README.md
-│   │   ├── install.sh               #   - install.sh, verify.sh, uninstall.sh
-│   │   ├── verify.sh                #   - scripts/ (helpers), config/, manifests/
-│   │   ├── uninstall.sh
-│   │   ├── manifest.yaml
-│   │   ├── .env.example
+│   │   ├── install.sh               #   - manifest.yaml, .env.example, README.md
+│   │   ├── verify.sh                #   - install.sh, verify.sh, uninstall.sh
+│   │   ├── uninstall.sh             #   - scripts/ (symlinks → ../../common/scripts/)
+│   │   ├── manifest.yaml            #     config/  (copy of ../../common/litellm-config.yaml)
+│   │   ├── .env.example             #     manifests/, scripts/, config/
 │   │   ├── README.md
-│   │   ├── init-db.sh
-│   │   ├── config/                  #     litellm-config.yaml, prometheus.yml.tmpl
+│   │   ├── prometheus.yml.tmpl
+│   │   ├── grafana/
 │   │   ├── manifests/               #     docker-compose.yml + init-db.sh
-│   │   └── scripts/                 #     preflight + load-images + generate-secrets
+│   │   ├── scripts/                 #     preflight + load-images + generate-secrets
+│   │   └── config/                  #     litellm-config.yaml
 │   ├── distribution/                # dc-distribution — same shape as dc-standalone
 │   │   ├── docker-compose.yml       #   (manifests/docker-compose.yml +
 │   │   ├── install.sh               #    manifests/litellm/docker-compose.yml)

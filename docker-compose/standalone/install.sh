@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
 # install.sh — install / manage the dc-standalone flavor.
 #
-# Auto-detects layout on first run:
+# Layout: this script + verify.sh + uninstall.sh + manifest.yaml + .env.example
+# + prometheus.yml.tmpl + certs/ live at the flavor root. The compose file +
+# init-db.sh live in manifests/, helper scripts (symlinks → ../../common/scripts/)
+# in scripts/, and the litellm config in config/. The same layout applies to
+# both the source tree checkout and the released tarball — no mode detection.
 #
-#   tarball mode    (./manifest.yaml + ./scripts/ + ./manifests/ all present)
-#     - Loads images from <sibling>/images/images.tar.gz (or --images=…)
-#     - Verifies SHA256 against manifest.yaml
-#     - Sets CONFIG_DIR=<SCRIPT_DIR>/config for in-tarball volume paths
-#     - Sibling images dir: ../images/images.tar.gz
-#
-#   source-tree mode (.env.example exists alongside, no tarball markers —
-#                    i.e. developer cloned the repo)
-#     - Pulls images from the registry via `docker compose pull`
-#     - Uses CONFIG_DIR default ../../common (baked into the compose file)
-#     - Helper scripts come from ../../common/scripts
+# Image acquisition (auto):
+#   - if <flavor-root>/../images/images.tar.gz exists (tarball install
+#     extracts the image bundle as a sibling), load + SHA256-verify it;
+#   - otherwise pull directly from the registry (developer checkout).
+# Force either path with --images=<file> or --skip-image-load.
 #
 # Usage:
 #   install.sh [up|down|clean|status]
@@ -47,48 +45,26 @@ for arg in "$@"; do
     --env-file=*)          ENV_FILE="${arg#*=}" ;;
     --images=*)            IMAGES_GZ="${arg#*=}" ; IMAGES_GZ_OVERRIDE=1 ;;
     -h|--help)
-      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' | tr -d '\r'
+      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' | tr -d '\r'
       exit 0 ;;
     *) echo "WARN: unknown arg ${arg}" ;;
   esac
 done
 
-# ---------- mode detection ----------
-# Tarball markers take priority — only fall back to source-tree when none match.
-if [[ -f "${SCRIPT_DIR}/manifest.yaml" \
-   && -d "${SCRIPT_DIR}/scripts" \
-   && -d "${SCRIPT_DIR}/manifests" ]]; then
-  MODE="tarball"
-elif [[ -f "${SCRIPT_DIR}/../docker-compose.yml" \
-    || -f "${SCRIPT_DIR}/docker-compose.yml" ]]; then
-  # Source-tree fallback: detect via the canonical template + compose file.
-  MODE="source-tree"
-else
-  echo "ERROR: cannot detect layout — neither tarball markers nor docker-compose.yml found" >&2
-  echo "       (tarball markers: manifest.yaml + scripts/ + manifests/ at script dir)" >&2
-  echo "       (source-tree marker: docker-compose.yml in the same dir or one up)" >&2
-  exit 1
-fi
-
-# ---------- mode-specific paths ----------
-case "${MODE}" in
-  tarball)
-    HELPERS_DIR="${SCRIPT_DIR}/scripts"
-    COMPOSE_FILE="${SCRIPT_DIR}/manifests/docker-compose.yml"
-    ENV_TEMPLATE="${SCRIPT_DIR}/.env.example"
-    CONFIG_DIR="${SCRIPT_DIR}/config"
-    IMAGES_GZ_DEFAULT="${SCRIPT_DIR}/../images/images.tar.gz"
-    ;;
-  source-tree)
-    HELPERS_DIR="${SCRIPT_DIR}/../../common/scripts"
-    COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
-    # dev template lives alongside (canonical source-of-truth — same file as
-    # the tarball ships at <install-root>/.env.example).
-    ENV_TEMPLATE="${SCRIPT_DIR}/.env.example"
-    CONFIG_DIR=""            # leave unset → compose file's default ../../common wins
-    IMAGES_GZ_DEFAULT=""
-    ;;
-esac
+# ---------- canonical paths ----------
+# Same shape for source tree and tarball:
+#   <flavor-root>/
+#     install.sh, verify.sh, uninstall.sh, manifest.yaml, .env.example,
+#     prometheus.yml.tmpl, certs/, grafana/
+#     manifests/   (docker-compose.yml, init-db.sh, rendered prometheus.yml)
+#     scripts/     (symlinks → ../../common/scripts/{preflight,load-images,generate-secrets}.sh)
+#     config/      (litellm-config.yaml — copy of ../../common/litellm-config.yaml
+#                   so operators can override per-flavor without touching common/)
+HELPERS_DIR="${SCRIPT_DIR}/scripts"
+COMPOSE_FILE="${SCRIPT_DIR}/manifests/docker-compose.yml"
+ENV_TEMPLATE="${SCRIPT_DIR}/.env.example"
+CONFIG_DIR="${SCRIPT_DIR}/config"
+IMAGES_GZ_DEFAULT="${SCRIPT_DIR}/../images/images.tar.gz"
 
 # ---------- down / clean / status ----------
 # These actions don't need an .env file (they just call `docker compose down`).
@@ -136,7 +112,7 @@ fi
 
 chmod 600 "${ENV_FILE}"
 set -a; . "${ENV_FILE}"; set +a
-echo ">>> flavor=${FLAVOR}, env=${ENV_FILE}, mode=${MODE}"
+echo ">>> flavor=${FLAVOR}, env=${ENV_FILE}"
 
 # ---------- helper functions (defined upfront so they're available to all
 #          later validation/compat blocks) ----------
@@ -405,47 +381,43 @@ echo ">>> preflight"
 bash "${HELPERS_DIR}/preflight.sh" --flavor="${FLAVOR}"
 
 # ---------- image acquisition ----------
+# Auto: load the local images bundle if one is found at the default path
+# (tarball install extracts it as a sibling); otherwise pull from the
+# configured registry (developer checkout, no offline bundle). Operators can
+# force either path with --images=<file> or --skip-image-load.
 if [[ ${SKIP_IMAGE_LOAD} -eq 0 ]]; then
-  case "${MODE}" in
-    tarball)
-      : "${IMAGES_GZ:=${IMAGES_GZ_DEFAULT}}"
-      [[ -f "${IMAGES_GZ}" ]] || {
-        echo "ERROR: images bundle not found at ${IMAGES_GZ}" >&2
-        echo "       extract agent-platform-images-<v>.tar.gz as a sibling, OR pass --images=<path>" >&2
+  : "${IMAGES_GZ:=${IMAGES_GZ_DEFAULT}}"
+  if [[ -n "${IMAGES_GZ}" && -f "${IMAGES_GZ}" ]]; then
+    # Optional SHA256 verification against manifest.yaml. The check is
+    # skipped when the expected sha is empty (single-arch / no per-arch
+    # binding), when the operator explicitly opts out via SKIP_SHA_CHECK=1,
+    # OR when the IMAGES_GZ was overridden via --images= (per-arch bundle
+    # path: the operator already picked the matching arch tarball; sha is
+    # then verified by load-images.sh against SHA256SUMS next to the bundle).
+    expected_sha="$(awk '/^  sha256:[[:space:]]*/ { sub(/^  sha256:[[:space:]]*/, ""); print; exit }' \
+                      "${SCRIPT_DIR}/manifest.yaml" 2>/dev/null || true)"
+    if [[ -n "${expected_sha}" && "${expected_sha}" != '""' && "${expected_sha}" != "<auto>" \
+          && "${IMAGES_GZ_OVERRIDE:-0}" != "1" ]]; then
+      actual_sha="$(sha256sum "${IMAGES_GZ}" | awk '{print $1}')"
+      if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+        echo "ERROR: image bundle SHA256 mismatch" >&2
+        echo "       expected: ${expected_sha}" >&2
+        echo "       actual:   ${actual_sha}" >&2
         exit 1
-      }
-      # Optional SHA256 verification against manifest.yaml. The check is
-      # skipped when the expected sha is empty (single-arch / no per-arch
-      # binding), when the operator explicitly opts out via SKIP_SHA_CHECK=1,
-      # OR when the IMAGES_GZ was overridden via --images= (per-arch bundle
-      # path: the operator already picked the matching arch tarball; sha is
-      # then verified by load-images.sh against SHA256SUMS next to the bundle).
-      expected_sha="$(awk '/^  sha256:[[:space:]]*/ { sub(/^  sha256:[[:space:]]*/, ""); print; exit }' \
-                        "${SCRIPT_DIR}/manifest.yaml" 2>/dev/null || true)"
-      if [[ -n "${expected_sha}" && "${expected_sha}" != '""' && "${expected_sha}" != "<auto>" \
-            && "${IMAGES_GZ_OVERRIDE:-0}" != "1" ]]; then
-        actual_sha="$(sha256sum "${IMAGES_GZ}" | awk '{print $1}')"
-        if [[ "${actual_sha}" != "${expected_sha}" ]]; then
-          echo "ERROR: image bundle SHA256 mismatch" >&2
-          echo "       expected: ${expected_sha}" >&2
-          echo "       actual:   ${actual_sha}" >&2
-          exit 1
-        fi
       fi
-      echo ">>> loading images from ${IMAGES_GZ}"
-      bash "${HELPERS_DIR}/load-images.sh" "${IMAGES_GZ}"
-      ;;
-    source-tree)
-      echo ">>> pulling images from registry"
-      docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" \
-        -p "${PROJECT_NAME}" pull
-      ;;
-  esac
+    fi
+    echo ">>> loading images from ${IMAGES_GZ}"
+    bash "${HELPERS_DIR}/load-images.sh" "${IMAGES_GZ}"
+  else
+    echo ">>> no local images bundle — pulling from registry"
+    docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" \
+      -p "${PROJECT_NAME}" pull
+  fi
 fi
 
 # ---------- render prometheus.yml from template ----------
 # Render ${SCRIPT_DIR}/prometheus.yml.tmpl → ${SCRIPT_DIR}/manifests/prometheus.yml
-# (compose file dir, so the bind-mount `./prometheus.yml` in docker-compose.yml
+# (compose file dir, so the bind-mount `../prometheus.yml` in docker-compose.yml
 # resolves correctly). Substitute <LITELLM_API_KEY> with the same
 # LITELLM_MASTER_KEY that gets injected into the litellm container (so
 # prometheus's bearer token matches litellm's expectation and the litellm-proxy
@@ -469,12 +441,10 @@ fi
 chmod 600 "${PROM_OUT}"   # contains the master key
 
 # ---------- apply ----------
-# CONFIG_DIR: explicit export only in tarball mode (where the in-tarball
-# config/ dir has the runtime configs). In source-tree mode we leave the
-# compose file's default (../../common) to take effect.
-if [[ -n "${CONFIG_DIR}" ]]; then
-  export CONFIG_DIR
-fi
+# Always export CONFIG_DIR — the compose file uses it for in-volume paths and
+# it points at <flavor-root>/config regardless of whether we're running from
+# source tree or a tarball.
+export CONFIG_DIR
 
 echo ">>> starting stack (docker compose up -d)"
 docker compose \
@@ -485,14 +455,9 @@ docker compose \
 
 # ---------- smoke test ----------
 echo ">>> verify"
-# Tarball mode bundles verify.sh at the tarball root. Source-tree mode has it
-# in the same dir too (canonical source-of-truth, same as install.sh).
-# In either case it lives at $SCRIPT_DIR/verify.sh when present; fall back
-# to the helpers dir if not.
+# verify.sh lives at the flavor root in both source tree and tarball.
 if [[ -x "${SCRIPT_DIR}/verify.sh" ]]; then
   bash "${SCRIPT_DIR}/verify.sh" || echo ">>> one or more smoke checks failed; see 'docker compose logs' for details" >&2
-elif [[ -x "${HELPERS_DIR}/verify.sh" ]]; then
-  bash "${HELPERS_DIR}/verify.sh" || true
 else
   echo ">>> verify.sh not found — skipping smoke test" >&2
 fi
@@ -517,7 +482,7 @@ fi
 cat <<EOF
 
 ────────────────────────────────────────────────────────────
- agent-platform stack is up (mode=${MODE})
+ agent-platform stack is up
 
    Console (UI — externally exposed):  http://${BANNER_IP}:${CONSOLE_PORT_VAL}/
      (open in your browser; nginx proxies /query to the backend in-network)
