@@ -7,7 +7,9 @@
 # This is the `dc-standalone` flavor: control plane + litellm share a single
 # postgres (with `litellm_db` created on first boot via init-db.sh) and a single
 # redis. The shared litellm config + prometheus scrape config are bind-mounted
-# from ../../common/ (single source of truth across all 4 flavors).
+# from ../config/ and ../grafana/ (one level up from this compose file's
+# manifests/ dir). install.sh always sets CONFIG_DIR=<flavor-root>/config, so
+# the same compose file works in both source tree and release tarball.
 #
 # Backend reaches postgres/redis via service names (same docker network), so
 # DATABASE_URL/REDIS_URL use `postgres:5432` and `redis:6379` — NOT 127.0.0.1,
@@ -25,8 +27,10 @@
 # stack's redis (6379): backend=8080 (host), litellm=4000, shared postgres=5433.
 #
 # Usage:
-#   cd docker-compose/standalone
-#   ./start.sh
+#   ./install.sh up         # bring up the stack
+#   ./install.sh down       # stop (keep volumes)
+#   ./install.sh clean      # stop + wipe volumes
+#   ./uninstall.sh --purge  # alias for clean
 services:
   litellm:
     # Mirrored from litellm/litellm:v1.89.4 to quay.io/vmware-ai/litellm:v1.89.4
@@ -56,10 +60,10 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/litellm_db
       LITELLM_LOG: "INFO"
     volumes:
-      # ${CONFIG_DIR:-../../common} resolves correctly in BOTH layouts:
-      #   - source tree:    defaults to <repo>/common/   (compose at docker-compose/standalone/)
-      #   - release tarball: install.sh exports CONFIG_DIR=<SCRIPT_DIR>/config so the
-      #                       same compose file works when packaged into manifests/
+      # install.sh sets CONFIG_DIR=<flavor-root>/config (one level up from this
+      # compose file). The `../../common` fallback is kept so the file still
+      # works when invoked by hand from a sibling checkout, but install.sh
+      # always overrides it.
       - ${CONFIG_DIR:-../../common}/litellm-config.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     restart: always
@@ -78,7 +82,7 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
+      - ../init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentplatform_user} -d ${POSTGRES_DB:-agentplatform}"]
       interval: 3s
@@ -114,8 +118,10 @@ services:
     volumes:
       # Rendered at install time by install.sh from prometheus.yml.tmpl
       # (with the LITELLM_MASTER_KEY substituted into the Bearer credentials).
-      # The gitignored ./prometheus.yml lives next to install.sh.
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      # The gitignored prometheus.yml lives one level up (flavor root), which
+      # is `<compose-dir>/../prometheus.yml` once the compose file lives in
+      # manifests/.
+      - ../prometheus.yml:/etc/prometheus/prometheus.yml
       - litellm_prom_data:/prometheus
     # wget is built into the prometheus image; /-/ready is the standard
     # health endpoint. Without this block, downstream `depends_on:
@@ -232,7 +238,7 @@ services:
 
   # ---------------------------------------------------------------------------
   # Grafana — observability dashboard. Auto-provisioned with the Prometheus
-  # datasource and an offline'd LiteLLM dashboard (see ./grafana/). Login
+  # datasource and an offline'd LiteLLM dashboard (see ../grafana/). Login
   # credentials default to admin/admin in dev; override via
   # GRAFANA_ADMIN_USER / GRAFANA_ADMIN_PASSWORD in .env.
   # ---------------------------------------------------------------------------
@@ -253,8 +259,8 @@ services:
     volumes:
       # Provisioning is read-only — operators edit files in the repo,
       # not the container's filesystem.
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
       # Persistence for grafana-internal state (dashboards saved via UI, users,
       # preferences). SQLite under /var/lib/grafana; survives container restarts.
       - grafana_data:/var/lib/grafana

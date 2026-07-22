@@ -91,13 +91,20 @@ package-images: package-images-amd64 package-images-arm64 ## Build both per-arch
 	@ls -1 $(RELEASE_DIR_IMAGES_PREFIX)-*.tar.gz 2>/dev/null || true
 
 # ----- dc-standalone -----
-# Per-flavor dir is the canonical source of its scripts + manifest + .env.example
-# + README. The Makefile just packages them into the tarball (one-way copy).
-# release/ does not exist; everything lives in the per-flavor dir.
+# Source tree and tarball share the same layout:
+#   <flavor-root>/
+#     install.sh, verify.sh, uninstall.sh, manifest.yaml, .env.example, README.md,
+#     prometheus.yml.tmpl, grafana/
+#     manifests/docker-compose.yml + init-db.sh
+#     scripts/{preflight,load-images,generate-secrets}.sh    (symlinks → common/scripts/)
+#     config/litellm-config.yaml                            (copy of common/...)
+# So the tarball is built by recursively copying the manifests/, scripts/,
+# config/ subtrees verbatim (-L follows the symlinks into real files so the
+# released tarball is fully self-contained, no symlink references left).
 package-dc-standalone: ## Build dc-standalone self-contained tarball
 	@echo ">>> packaging dc-standalone"
 	@rm -rf $(RELEASE_DIR_DC_STANDALONE)
-	@mkdir -p $(RELEASE_DIR_DC_STANDALONE)/config $(RELEASE_DIR_DC_STANDALONE)/manifests $(RELEASE_DIR_DC_STANDALONE)/scripts
+	@mkdir -p $(RELEASE_DIR_DC_STANDALONE)
 	@cp docker-compose/standalone/install.sh    $(RELEASE_DIR_DC_STANDALONE)/install.sh
 	@cp docker-compose/standalone/verify.sh     $(RELEASE_DIR_DC_STANDALONE)/verify.sh
 	@cp docker-compose/standalone/uninstall.sh  $(RELEASE_DIR_DC_STANDALONE)/uninstall.sh
@@ -109,12 +116,9 @@ package-dc-standalone: ## Build dc-standalone self-contained tarball
 	@cp docs/dc-standalone-operations.md         $(RELEASE_DIR_DC_STANDALONE)/dc-standalone-operations.md
 	@cp docs/dc-standalone-operations.zh-CN.md   $(RELEASE_DIR_DC_STANDALONE)/dc-standalone-operations.zh-CN.md
 	@cp docs/README.md                           $(RELEASE_DIR_DC_STANDALONE)/DOCS-README.md
-	@cp $(COMMON_CONFIG)/litellm-config.yaml    $(RELEASE_DIR_DC_STANDALONE)/config/
-	@cp docker-compose/standalone/docker-compose.yml $(RELEASE_DIR_DC_STANDALONE)/manifests/
-	@cp docker-compose/standalone/init-db.sh          $(RELEASE_DIR_DC_STANDALONE)/manifests/
-	@cp $(COMMON_SCRIPTS)/preflight.sh         $(RELEASE_DIR_DC_STANDALONE)/scripts/
-	@cp $(COMMON_SCRIPTS)/load-images.sh        $(RELEASE_DIR_DC_STANDALONE)/scripts/
-	@cp $(COMMON_SCRIPTS)/generate-secrets.sh   $(RELEASE_DIR_DC_STANDALONE)/scripts/
+	@cp -RL docker-compose/standalone/manifests/. $(RELEASE_DIR_DC_STANDALONE)/manifests/
+	@cp -RL docker-compose/standalone/scripts/.   $(RELEASE_DIR_DC_STANDALONE)/scripts/
+	@cp -RL docker-compose/standalone/config/.    $(RELEASE_DIR_DC_STANDALONE)/config/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml
 	@rm -f $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_DC_STANDALONE)/install.sh $(RELEASE_DIR_DC_STANDALONE)/verify.sh \
