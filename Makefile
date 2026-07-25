@@ -10,10 +10,10 @@
 #   agent-platform-k8s-ha-<v>.tar.gz                  (helm-based)
 #
 # Each per-flavor tarball is **self-contained** — install.sh, verify.sh,
-# uninstall.sh, manifest.yaml, .env.example, config/, manifests/, scripts/
-# all live at the tarball root. The image bundle is shipped separately so
-# the operator can extract both as siblings and `install.sh` finds the
-# images automatically at ../images/images.tar.gz.
+# uninstall.sh, manifest.yaml, .env.example, manifests/, scripts/ all live
+# at the tarball root. The image bundle is shipped separately so the
+# operator can extract both as siblings and `install.sh` finds the images
+# automatically at `../agent-platform-images-<v>-<arch>/images/images.tar.gz`.
 #
 # See README.md for the full picture and target-environment usage.
 
@@ -94,36 +94,38 @@ package-images: package-images-amd64 package-images-arm64 ## Build both per-arch
 # Source tree and tarball share the same layout:
 #   <flavor-root>/
 #     install.sh, verify.sh, uninstall.sh, manifest.yaml, .env.example, README.md,
-#     prometheus.yml.tmpl, grafana/
-#     manifests/docker-compose.yml + init-db.sh
+#     manifests/docker-compose.yml + init-db.sh + grafana/ +
+#                   prometheus.yml.tmpl + litellm-config.yaml
 #     scripts/{preflight,load-images,generate-secrets}.sh    (symlinks → common/scripts/)
-#     config/litellm-config.yaml                            (copy of common/...)
-# So the tarball is built by recursively copying the manifests/, scripts/,
-# config/ subtrees verbatim (-L follows the symlinks into real files so the
+# So the tarball is built by recursively copying the manifests/, scripts/
+# subtrees verbatim (-L follows the symlinks into real files so the
 # released tarball is fully self-contained, no symlink references left).
+# Everything compose bind-mounts (./init-db.sh, ./prometheus.yml,
+# ./grafana/..., ./litellm-config.yaml) lives inside manifests/ alongside
+# the compose file itself — no ../... paths anywhere.
 package-dc-standalone: ## Build dc-standalone self-contained tarball
 	@echo ">>> packaging dc-standalone"
 	@rm -rf $(RELEASE_DIR_DC_STANDALONE)
-	@mkdir -p $(RELEASE_DIR_DC_STANDALONE)
+	@mkdir -p $(RELEASE_DIR_DC_STANDALONE) $(RELEASE_DIR_DC_STANDALONE)/manifests
 	@cp docker-compose/standalone/install.sh    $(RELEASE_DIR_DC_STANDALONE)/install.sh
 	@cp docker-compose/standalone/verify.sh     $(RELEASE_DIR_DC_STANDALONE)/verify.sh
 	@cp docker-compose/standalone/uninstall.sh  $(RELEASE_DIR_DC_STANDALONE)/uninstall.sh
 	@cp docker-compose/standalone/manifest.yaml  $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml
 	@cp docker-compose/standalone/.env.example  $(RELEASE_DIR_DC_STANDALONE)/.env.example
 	@cp docker-compose/standalone/README.md      $(RELEASE_DIR_DC_STANDALONE)/README.md
-	@cp docker-compose/standalone/prometheus.yml.tmpl $(RELEASE_DIR_DC_STANDALONE)/prometheus.yml.tmpl
-	@cp -r docker-compose/standalone/grafana/    $(RELEASE_DIR_DC_STANDALONE)/grafana/
 	@cp docs/dc-standalone-operations.md         $(RELEASE_DIR_DC_STANDALONE)/dc-standalone-operations.md
 	@cp docs/dc-standalone-operations.zh-CN.md   $(RELEASE_DIR_DC_STANDALONE)/dc-standalone-operations.zh-CN.md
 	@cp docs/README.md                           $(RELEASE_DIR_DC_STANDALONE)/DOCS-README.md
 	@cp -RL docker-compose/standalone/manifests/. $(RELEASE_DIR_DC_STANDALONE)/manifests/
 	@cp -RL docker-compose/standalone/scripts/.   $(RELEASE_DIR_DC_STANDALONE)/scripts/
-	@cp -RL docker-compose/standalone/config/.    $(RELEASE_DIR_DC_STANDALONE)/config/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml
 	@rm -f $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_DC_STANDALONE)/install.sh $(RELEASE_DIR_DC_STANDALONE)/verify.sh \
 	         $(RELEASE_DIR_DC_STANDALONE)/uninstall.sh $(RELEASE_DIR_DC_STANDALONE)/scripts/*.sh
-	@cd $(DIST_DIR) && tar -czf agent-platform-dc-standalone-$(VERSION).tar.gz agent-platform-dc-standalone-$(VERSION)
+# COPYFILE_DISABLE=1 suppresses macOS ._* AppleDouble files;
+# --no-xattrs strips pax LIBARCHIVE.xattr.* headers so GNU tar on Linux
+# doesn't print "Ignoring unknown extended header keyword" warnings.
+	@cd $(DIST_DIR) && COPYFILE_DISABLE=1 tar --no-xattrs -czf agent-platform-dc-standalone-$(VERSION).tar.gz agent-platform-dc-standalone-$(VERSION)
 	@echo ">>> $(DC_STANDALONE_TARBALL)"
 
 # ----- dc-distribution -----
@@ -147,7 +149,7 @@ package-dc-distribution: ## Build dc-distribution self-contained tarball
 	@rm -f $(RELEASE_DIR_DC_DISTRIBUTION)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_DC_DISTRIBUTION)/install.sh $(RELEASE_DIR_DC_DISTRIBUTION)/verify.sh \
 	         $(RELEASE_DIR_DC_DISTRIBUTION)/uninstall.sh $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/*.sh
-	@cd $(DIST_DIR) && tar -czf agent-platform-dc-distribution-$(VERSION).tar.gz agent-platform-dc-distribution-$(VERSION)
+	@cd $(DIST_DIR) && COPYFILE_DISABLE=1 tar --no-xattrs -czf agent-platform-dc-distribution-$(VERSION).tar.gz agent-platform-dc-distribution-$(VERSION)
 	@echo ">>> $(DC_DISTRIBUTION_TARBALL)"
 
 # ----- k8s-standalone (helm) -----
@@ -173,7 +175,7 @@ package-k8s-standalone: ## Build k8s-standalone (helm-based) self-contained tarb
 	@rm -f $(RELEASE_DIR_K8S_STANDALONE)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_K8S_STANDALONE)/install.sh $(RELEASE_DIR_K8S_STANDALONE)/verify.sh \
 	         $(RELEASE_DIR_K8S_STANDALONE)/uninstall.sh $(RELEASE_DIR_K8S_STANDALONE)/scripts/*.sh
-	@cd $(DIST_DIR) && tar -czf agent-platform-k8s-standalone-$(VERSION).tar.gz agent-platform-k8s-standalone-$(VERSION)
+	@cd $(DIST_DIR) && COPYFILE_DISABLE=1 tar --no-xattrs -czf agent-platform-k8s-standalone-$(VERSION).tar.gz agent-platform-k8s-standalone-$(VERSION)
 	@echo ">>> $(K8S_STANDALONE_TARBALL)"
 
 # ----- k8s-ha (helm) -----
@@ -196,7 +198,7 @@ package-k8s-ha: ## Build k8s-ha (helm-based) self-contained tarball
 	@rm -f $(RELEASE_DIR_K8S_HA)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_K8S_HA)/install.sh $(RELEASE_DIR_K8S_HA)/verify.sh \
 	         $(RELEASE_DIR_K8S_HA)/uninstall.sh $(RELEASE_DIR_K8S_HA)/scripts/*.sh
-	@cd $(DIST_DIR) && tar -czf agent-platform-k8s-ha-$(VERSION).tar.gz agent-platform-k8s-ha-$(VERSION)
+	@cd $(DIST_DIR) && COPYFILE_DISABLE=1 tar --no-xattrs -czf agent-platform-k8s-ha-$(VERSION).tar.gz agent-platform-k8s-ha-$(VERSION)
 	@echo ">>> $(K8S_HA_TARBALL)"
 
 # ---------- render to dist/ for local testing (no release packaging) ----------

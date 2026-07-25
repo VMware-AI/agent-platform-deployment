@@ -5,14 +5,17 @@
 flavor: dc-standalone
 version: 0.0.0          # overwritten by Makefile (git describe)
 
-# Where to find the offline image bundle. install.sh looks for this path
-# relative to itself (../images/images.tar.gz by default, OR --images=<path>).
-# Per-arch bundles live in agent-platform-images-<v>-<arch>/ subdirs — extract
-# the matching arch tarball alongside the flavor tarball and pass --images=
-# explicitly.
+# Where to find the offline image bundle. install.sh probes this path
+# relative to itself via glob `../agent-platform-images-*/images/images.tar.gz`
+# (per-arch bundle dir created by build-images.sh). Override with --images=.
+# Per-arch bundles live in agent-platform-images-<v>-<arch>/ subdirs —
+# extract the matching arch tarball alongside the flavor tarball.
+#
+# SHA256 verification is read from the bundle's own SHA256SUMS file at
+# install time (always shipped by build-images.sh), so this flavor
+# manifest does not need to carry a per-bundle sha field.
 images:
-  bundle: ../images/images.tar.gz
-  sha256: ""             # overwritten by Makefile after `docker save | gzip`
+  bundle: ../agent-platform-images-*/images/images.tar.gz
 
 # Per-flavor install hints. install.sh reads these for default port mappings
 # and banner output.

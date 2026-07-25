@@ -32,8 +32,9 @@ cd docker-compose/standalone
 ./install.sh               # auto-detects layout; brings the stack up
 
 ./install.sh down          # stop, keep volumes
-./install.sh clean         # stop + wipe volumes (postgres data, redis, prom)
 ./install.sh status        # show container state
+./uninstall.sh             # stop + wipe volumes (was: install.sh clean)
+./uninstall.sh --purge     # + remove images + delete .env / certs/ / prometheus.yml (bundle dir preserved)
 ```
 
 The same `install.sh` works for both layouts:
