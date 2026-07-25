@@ -67,15 +67,15 @@ $EDITOR .env
 8. Verify SHA256 against `manifest.yaml` if a non-empty `images.sha256`
    is set, then `scripts/load-images.sh ../images/images.tar.gz` →
    `docker load -i`. (Source-tree path goes `docker compose pull` instead.)
-9. **Render `prometheus.yml.tmpl` → `prometheus.yml`** in the install
-   root — substitutes the same `LITELLM_MASTER_KEY` into Bearer
-   credentials so prometheus can scrape litellm's `/metrics`. Re-renders
-   every install so rotated keys are picked up automatically. Rendered
-   file is gitignored + mode 600.
-10. Set `CONFIG_DIR=<install-root>/config` so compose file volume paths
-    resolve to the in-tarball `config/` dir (not `../../common`). Then
-    `docker compose -f manifests/docker-compose.yml --env-file .env
-    -p agent-platform up -d`.
+9. **Render `prometheus.yml.tmpl` → `prometheus.yml`** in `manifests/` —
+   substitutes the same `LITELLM_MASTER_KEY` into Bearer credentials so
+   prometheus can scrape litellm's `/metrics`. Re-renders every install so
+   rotated keys are picked up automatically. Rendered file is gitignored
+   + mode 644 (world-readable so the prometheus container's `nobody` user
+   can read it).
+10. `docker compose -f manifests/docker-compose.yml --env-file .env
+    -p agent-platform up -d`. Compose uses only `./...` bind-mount paths
+    relative to its own dir; no per-flavor env vars to wire up.
 11. `./verify.sh` — smoke test the **7 containers** + **5 HTTP probes** +
     prometheus target-state check (incl. grafana + litellm + self).
 
@@ -94,8 +94,9 @@ cd agent_platform-deployment/docker-compose/standalone
 
 `install.sh` auto-detects the layout — same flow as §1 but:
 
-- It runs from the source tree; the compose file's `${CONFIG_DIR:-../../common}`
-  default resolves to `<repo>/common/` (correct for this layout).
+- It runs from the source tree; the compose file's `./...` bind-mounts
+  resolve to `manifests/` next to the compose file itself (same as in the
+  tarball — no layout switching).
 - It does `docker compose pull` instead of `load-images.sh`, so the images
   come from the registry directly. Requires outbound network to
   `quay.io/vmware-ai/*` and `quay.io/agent-platform-*`.
@@ -260,30 +261,35 @@ Common failures and where to look first:
 
 ---
 
-## 7. Stop vs clean vs uninstall
+## 7. Stop vs uninstall
 
-| Command | Containers | Volumes (pg_data, redis_data, litellm_prom_data, grafana_data) | `.env`, `.secrets_encryption_key` |
-|---|---|---|---|
-| `./uninstall.sh` | removed | **kept** (DB survives) | kept |
-| `./uninstall.sh --purge` | removed | **wiped** (compose `down -v`) | kept |
-| `rm -f .env .secrets_encryption_key` | — | — | wiped |
-| `./install.sh down` | removed | kept | kept |
-| `./install.sh clean` | removed | wiped | kept |
-| `rm -rf <install-root>` | — | — | everything gone |
+| Command | Containers | Volumes (pg_data, redis_data, litellm_prom_data, grafana_data) | Compose-declared images | `.env`, `.secrets_encryption_key`, `certs/`, `manifests/prometheus.yml` | Sibling `agent-platform-images-*/` bundle |
+|---|---|---|---|---|---|
+| `./install.sh down` | removed | kept | kept | kept | kept |
+| `./install.sh status` | (no teardown; shows state) | — | — | — | — |
+| `./uninstall.sh` | removed | **wiped** (compose `down -v`) | kept | kept | kept |
+| `./uninstall.sh --purge` | removed | wiped | **removed** (`--rmi all`) | **deleted** | **kept** |
+| `./uninstall.sh --purge -y` | same as `--purge`, no confirmation prompt | | | | |
 
 Notes:
 
 - The volumes live in docker's named-volume store, not in your install root.
-  `./uninstall.sh --purge` only removes them if compose created them with
-  `docker compose down -v`. If you moved `pg_data` to a host bind-mount,
-  you'll need to `rm -rf` it manually.
-- `.secrets_encryption_key` is **never** deleted by any uninstall script —
-  intentional, because losing it strands every encrypted credential in
-  `platform_secrets`. Back it up before uninstalling.
-- The **images** (7 docker images, ~3 GB — litellm / postgres / redis /
-  prometheus / backend / console / grafana) stay in the docker image cache
-  after uninstall. To reclaim disk: `docker image prune -a` (careful —
-  this removes ALL unused images, not just ours).
+  `./uninstall.sh` removes them because it adds `--volumes` to
+  `docker compose down`. If you moved `pg_data` to a host bind-mount,
+  you'll need to `rm -rf` it manually — `--purge` won't touch host bind-mounts.
+- **`--purge` deletes `.secrets_encryption_key`**. This is intentional and
+  destructive: losing it strands every encrypted credential in
+  `platform_secrets`. **Back it up before `--purge` if you might want to
+  recover any encrypted credentials.**
+- The `agent-platform-images-*/` dir is a sibling (not under install root)
+  that the operator extracted from the offline image-bundle tarball.
+  **`--purge` does NOT remove it** — it's the operator's install artifact,
+  not runtime state. Keeping it lets the next `./install.sh up` reuse the
+  bundle without re-downloading / re-extracting. To remove it manually:
+  `rm -rf <flavor-root>/../agent-platform-images-*`.
+- The TLS cert files inside `certs/` AND the staged copies under
+  `manifests/tls.crt` / `manifests/tls.key` (install.sh stages them there
+  so compose's relative-path bind-mounts work) are both removed by `--purge`.
 
 ---
 
@@ -291,7 +297,7 @@ Notes:
 
 To move to a newer version while keeping data:
 
-1. `./uninstall.sh` (no `--purge` — keeps volumes).
+1. `./install.sh down` (stops containers, **keeps volumes and configs**).
 2. Replace the install-root directory with the new tarball.
 3. **Restore `.env` and `.secrets_encryption_key`** from backup, OR let
    `install.sh` generate new ones (this will strand all encrypted

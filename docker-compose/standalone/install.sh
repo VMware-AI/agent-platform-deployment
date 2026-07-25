@@ -1,28 +1,33 @@
 #!/usr/bin/env bash
 # install.sh — install / manage the dc-standalone flavor.
 #
-# Layout: this script + verify.sh + uninstall.sh + manifest.yaml + .env.example
-# + prometheus.yml.tmpl + certs/ live at the flavor root. The compose file +
-# init-db.sh live in manifests/, helper scripts (symlinks → ../../common/scripts/)
-# in scripts/, and the litellm config in config/. The same layout applies to
-# both the source tree checkout and the released tarball — no mode detection.
+# Layout: install.sh + verify.sh + uninstall.sh + manifest.yaml + .env.example
+# + certs/ live at the flavor root. The compose file, init-db.sh, grafana/,
+# the prometheus.yml template, the litellm config, and the rendered
+# prometheus.yml all live under manifests/ (alongside docker-compose.yml so
+# compose's relative bind-mounts resolve cleanly with ./... paths). Helper
+# scripts (symlinks → ../../common/scripts/) live in scripts/. The same
+# layout applies to both the source tree checkout and the released tarball.
 #
 # Image acquisition (auto):
-#   - if <flavor-root>/../images/images.tar.gz exists (tarball install
-#     extracts the image bundle as a sibling), load + SHA256-verify it;
+#   - if <flavor-root>/../agent-platform-images-<v>-<arch>/images/images.tar.gz
+#     exists (tarball install extracts the matching-arch bundle as a sibling),
+#     load + SHA256-verify it;
 #   - otherwise pull directly from the registry (developer checkout).
 # Force either path with --images=<file> or --skip-image-load.
 #
 # Usage:
-#   install.sh [up|down|clean|status]
+#   install.sh [up|down|status]
 #              [--env-file=<path>] [--images=<path>] [--skip-image-load]
 #              [--namespace=<name>]
 #
 # Sub-actions (default = up):
 #   up     bring the stack up (generates .env on first run if missing)
 #   down   stop containers, keep volumes
-#   clean  stop containers AND wipe named volumes (postgres data etc.)
 #   status show container state
+#
+# For volume-wipe and full uninstall use ./uninstall.sh (no flag = wipe
+# volumes; --purge = + images + generated configs).
 #
 # Exit codes: 0 OK, 1 preflight / config failed, 2 unsupported flag, 3 apply failed.
 
@@ -40,12 +45,17 @@ IMAGES_GZ=""
 IMAGES_GZ_OVERRIDE=0
 for arg in "$@"; do
   case "${arg}" in
-    up|down|clean|status) ACTION="${arg}" ;;
+    up|down|status) ACTION="${arg}" ;;
+    clean)
+      echo "ERROR: 'clean' is no longer an install.sh sub-action." >&2
+      echo "       Use ./uninstall.sh        to stop containers + wipe named volumes (was: install.sh clean)" >&2
+      echo "       Use ./uninstall.sh --purge to also remove images + generated configs (.env, certs/, prometheus.yml, ...)" >&2
+      exit 2 ;;
     --skip-image-load)     SKIP_IMAGE_LOAD=1 ;;
     --env-file=*)          ENV_FILE="${arg#*=}" ;;
     --images=*)            IMAGES_GZ="${arg#*=}" ; IMAGES_GZ_OVERRIDE=1 ;;
     -h|--help)
-      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' | tr -d '\r'
+      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' | tr -d '\r'
       exit 0 ;;
     *) echo "WARN: unknown arg ${arg}" ;;
   esac
@@ -54,20 +64,30 @@ done
 # ---------- canonical paths ----------
 # Same shape for source tree and tarball:
 #   <flavor-root>/
-#     install.sh, verify.sh, uninstall.sh, manifest.yaml, .env.example,
-#     prometheus.yml.tmpl, certs/, grafana/
-#     manifests/   (docker-compose.yml, init-db.sh, rendered prometheus.yml)
+#     install.sh, verify.sh, uninstall.sh, manifest.yaml, .env.example, certs/
+#     manifests/   (docker-compose.yml, init-db.sh, grafana/,
+#                   prometheus.yml.tmpl + rendered prometheus.yml,
+#                   litellm-config.yaml)
 #     scripts/     (symlinks → ../../common/scripts/{preflight,load-images,generate-secrets}.sh)
-#     config/      (litellm-config.yaml — copy of ../../common/litellm-config.yaml
-#                   so operators can override per-flavor without touching common/)
 HELPERS_DIR="${SCRIPT_DIR}/scripts"
 COMPOSE_FILE="${SCRIPT_DIR}/manifests/docker-compose.yml"
 ENV_TEMPLATE="${SCRIPT_DIR}/.env.example"
-CONFIG_DIR="${SCRIPT_DIR}/config"
-IMAGES_GZ_DEFAULT="${SCRIPT_DIR}/../images/images.tar.gz"
+# Resolve the per-arch offline image bundle the operator extracted as a
+# sibling. The tarball creates `agent-platform-images-<v>-<arch>/` (see
+# Makefile RELEASE_DIR_IMAGES_PREFIX); we glob for that and take the
+# first match. With nullglob set, an empty IMAGES_GZ_DEFAULT means no
+# bundle found → fall through to the registry pull path below.
+shopt -s nullglob
+IMAGES_GZ_DEFAULT=""
+for candidate in "${SCRIPT_DIR}"/../agent-platform-images-*/images/images.tar.gz; do
+  IMAGES_GZ_DEFAULT="${candidate}"
+  break
+done
+shopt -u nullglob
 
-# ---------- down / clean / status ----------
+# ---------- down / status ----------
 # These actions don't need an .env file (they just call `docker compose down`).
+# Volume / image / config-file cleanup lives in ./uninstall.sh.
 if [[ "${ACTION}" != "up" ]]; then
   : "${ENV_FILE:=${SCRIPT_DIR}/.env}"
   [[ -f "${ENV_FILE}" ]] && { set -a; . "${ENV_FILE}"; set +a; }
@@ -76,11 +96,6 @@ if [[ "${ACTION}" != "up" ]]; then
       docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" \
         -p "${PROJECT_NAME}" down
       echo "stack stopped (pg/redis/prom volumes kept)."
-      exit 0 ;;
-    clean)
-      docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" \
-        -p "${PROJECT_NAME}" down -v
-      echo "stack stopped + all volumes removed."
       exit 0 ;;
     status)
       docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" ps
@@ -388,21 +403,27 @@ bash "${HELPERS_DIR}/preflight.sh" --flavor="${FLAVOR}"
 if [[ ${SKIP_IMAGE_LOAD} -eq 0 ]]; then
   : "${IMAGES_GZ:=${IMAGES_GZ_DEFAULT}}"
   if [[ -n "${IMAGES_GZ}" && -f "${IMAGES_GZ}" ]]; then
-    # Optional SHA256 verification against manifest.yaml. The check is
-    # skipped when the expected sha is empty (single-arch / no per-arch
-    # binding), when the operator explicitly opts out via SKIP_SHA_CHECK=1,
-    # OR when the IMAGES_GZ was overridden via --images= (per-arch bundle
-    # path: the operator already picked the matching arch tarball; sha is
-    # then verified by load-images.sh against SHA256SUMS next to the bundle).
-    expected_sha="$(awk '/^  sha256:[[:space:]]*/ { sub(/^  sha256:[[:space:]]*/, ""); print; exit }' \
-                      "${SCRIPT_DIR}/manifest.yaml" 2>/dev/null || true)"
-    if [[ -n "${expected_sha}" && "${expected_sha}" != '""' && "${expected_sha}" != "<auto>" \
-          && "${IMAGES_GZ_OVERRIDE:-0}" != "1" ]]; then
+    # SHA256 verification. Prefer the image bundle's own SHA256SUMS file
+    # (always shipped next to images.tar.gz by build-images.sh — canonical,
+    # stays in sync with any rebuild). Fall back to the install flavor's
+    # manifest.yaml `images.sha256:` field for legacy / no-bundle setups.
+    # Skipped when --images= was passed (operator picked the bundle; load-images.sh
+    # re-verifies SHA256SUMS at load time).
+    expected_sha=""
+    BUNDLE_DIR="$(dirname "${IMAGES_GZ}")"   # .../agent-platform-images-<v>-<arch>/images/
+    if [[ -f "${BUNDLE_DIR}/SHA256SUMS" ]]; then
+      expected_sha="$(awk '{print $1}' "${BUNDLE_DIR}/SHA256SUMS" | head -1)"
+    else
+      expected_sha="$(awk '/^  sha256:[[:space:]]*/ { sub(/^  sha256:[[:space:]]*/, ""); sub(/[[:space:]]*#.*$/, ""); print; exit }' \
+                        "${SCRIPT_DIR}/manifest.yaml" 2>/dev/null || true)"
+    fi
+    if [[ -n "${expected_sha}" && "${IMAGES_GZ_OVERRIDE:-0}" != "1" ]]; then
       actual_sha="$(sha256sum "${IMAGES_GZ}" | awk '{print $1}')"
       if [[ "${actual_sha}" != "${expected_sha}" ]]; then
         echo "ERROR: image bundle SHA256 mismatch" >&2
         echo "       expected: ${expected_sha}" >&2
         echo "       actual:   ${actual_sha}" >&2
+        echo "       bundle:   ${IMAGES_GZ}" >&2
         exit 1
       fi
     fi
@@ -416,14 +437,15 @@ if [[ ${SKIP_IMAGE_LOAD} -eq 0 ]]; then
 fi
 
 # ---------- render prometheus.yml from template ----------
-# Render ${SCRIPT_DIR}/prometheus.yml.tmpl → ${SCRIPT_DIR}/manifests/prometheus.yml
-# (compose file dir, so the bind-mount `../prometheus.yml` in docker-compose.yml
-# resolves correctly). Substitute <LITELLM_API_KEY> with the same
-# LITELLM_MASTER_KEY that gets injected into the litellm container (so
+# Render ${SCRIPT_DIR}/manifests/prometheus.yml.tmpl → ${SCRIPT_DIR}/manifests/prometheus.yml
+# (both files in the compose file's dir, so the bind-mount `./prometheus.yml`
+# in docker-compose.yml resolves correctly). Substitute <LITELLM_API_KEY> with
+# the same LITELLM_MASTER_KEY that gets injected into the litellm container (so
 # prometheus's bearer token matches litellm's expectation and the litellm-proxy
 # target reports UP). Re-renders on every install so a rotated key is picked
-# up automatically. The rendered file is gitignored + mode 600.
-PROM_TEMPLATE="${SCRIPT_DIR}/prometheus.yml.tmpl"
+# up automatically. The rendered file is gitignored + world-readable (see
+# chmod 644 below — the prometheus container runs as UID 65534 / nobody).
+PROM_TEMPLATE="${SCRIPT_DIR}/manifests/prometheus.yml.tmpl"
 PROM_OUT="${SCRIPT_DIR}/manifests/prometheus.yml"
 if [[ -f "${PROM_TEMPLATE}" ]]; then
   if [[ -z "${LITELLM_MASTER_KEY:-}" ]]; then
@@ -438,14 +460,17 @@ else
   echo "       (Makefile should package prometheus.yml.tmpl alongside the tarball)" >&2
   exit 1
 fi
-chmod 600 "${PROM_OUT}"   # contains the master key
+chmod 644 "${PROM_OUT}"   # must be world-readable: the prometheus container runs
+                           # as UID 65534 (nobody), and bind-mounts preserve the
+                           # host file's mode. mode 600 owned by root would EACCES.
+                           # The LITELLM_API_KEY bearer token here is the same
+                           # value already in .env (mode 600 but readable by sudo),
+                           # so the extra read exposure is marginal.
 
 # ---------- apply ----------
-# Always export CONFIG_DIR — the compose file uses it for in-volume paths and
-# it points at <flavor-root>/config regardless of whether we're running from
-# source tree or a tarball.
-export CONFIG_DIR
-
+# Bring the stack up. The compose file uses only `./...` bind-mount paths
+# relative to its own dir (= ${SCRIPT_DIR}/manifests/), so no per-flavor
+# env vars need to be exported for the operator.
 echo ">>> starting stack (docker compose up -d)"
 docker compose \
   -f "${COMPOSE_FILE}" \
@@ -518,11 +543,12 @@ cat <<EOF
  Add an upstream from the UI (or GraphQL):
    model=openai/MiniMax-Text-01  api_base=https://api.minimaxi.com/v1  apiKey=<your minimax key>
 
- To stop / clean / uninstall:
+ To stop / uninstall:
    ./install.sh down     # stop containers, keep volumes
-   ./install.sh clean    # stop containers + wipe volumes
    ./install.sh status   # show container state
-   ./uninstall.sh        # alias for ./install.sh down (kept for compat)
-   ./uninstall.sh --purge
+   ./uninstall.sh        # stop containers + WIPE named volumes (was: ./install.sh clean)
+   ./uninstall.sh --purge   # + remove compose images (from docker cache) + delete .env / certs/ / prometheus.yml
+                            # NOTE: --purge keeps the offline image-bundle dir (../agent-platform-images-*/)
+   ./uninstall.sh --purge -y  # skip the --purge confirmation prompt
 ────────────────────────────────────────────────────────────
 EOF

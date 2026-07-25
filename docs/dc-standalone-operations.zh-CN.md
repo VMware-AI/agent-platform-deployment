@@ -65,14 +65,14 @@ $EDITOR .env
 8. 如 `manifest.yaml` 里 `images.sha256` 非空，先校验 SHA256，
    再 `scripts/load-images.sh ../images/images.tar.gz` →
    `docker load -i`。（源码树模式走 `docker compose pull`。）
-9. **渲染 `prometheus.yml.tmpl` → `prometheus.yml`** 到 install-root
-   顶层 —— 把 `LITELLM_MASTER_KEY` 代入 Bearer 凭据，使 prometheus
-   能抓 litellm 的 `/metrics`。每次 install 都重新渲染，密钥轮换
-   后自动生效。渲染产物已 gitignore + mode 600。
-10. 设置 `CONFIG_DIR=<install-root>/config` 让 compose 卷路径指向
-    tarball 自带的 `config/`（而不是源码树的 `../../common`），
-    再 `docker compose -f manifests/docker-compose.yml --env-file .env
-    -p agent-platform up -d`。
+9. **渲染 `prometheus.yml.tmpl` → `prometheus.yml`** 到 `manifests/`
+   —— 把 `LITELLM_MASTER_KEY` 代入 Bearer 凭据，使 prometheus 能抓
+   litellm 的 `/metrics`。每次 install 都重新渲染，密钥轮换后自动
+   生效。渲染产物已 gitignore，宿主权限 644（world-readable，因为
+   prometheus 容器以 `nobody` 用户运行）。
+10. `docker compose -f manifests/docker-compose.yml --env-file .env
+    -p agent-platform up -d`。compose 里所有 bind-mount 路径都是相对
+    它自己目录的 `./...`，无需在 `.env` 里塞任何 layout 相关的变量。
 11. `./verify.sh` —— smoke test，**7 个容器** + **5 个 HTTP 探针** +
     prometheus 抓取状态（包含 grafana、litellm、self）。
 
@@ -91,8 +91,8 @@ cd agent_platform-deployment/docker-compose/standalone
 
 `install.sh` 会自动检测布局 —— 流程和 §1 一样，但有这些区别：
 
-- 在源码树下执行；compose 文件里 `${CONFIG_DIR:-../../common}`
-  默认值解析到 `<repo>/common/`（这个 layout 下是对的）。
+- 在源码树下执行；compose 文件的 `./...` bind-mount 解析到 `manifests/`
+  目录（跟 tarball 里完全一致，**没有 layout 切换**）。
 - 走 `docker compose pull`，不走 `load-images.sh`；直接从镜像仓库
   拉取。需要出口网络能访问 `quay.io/vmware-ai/*` 和
   `quay.io/agent-platform-*`。
@@ -255,30 +255,33 @@ docker compose -p agent-platform top backend
 
 ---
 
-## 7. 停 / 清 / 卸载 对比
+## 7. 停 / 卸载 对比
 
-| 命令 | 容器 | 数据卷（pg_data, redis_data, litellm_prom_data, grafana_data） | `.env`, `.secrets_encryption_key` |
-|---|---|---|---|
-| `./uninstall.sh` | 删除 | **保留**（DB 还在） | 保留 |
-| `./uninstall.sh --purge` | 删除 | **清空**（compose `down -v`） | 保留 |
-| `rm -f .env .secrets_encryption_key` | — | — | 清空 |
-| `./install.sh down` | 删除 | 保留 | 保留 |
-| `./install.sh clean` | 删除 | 清空 | 保留 |
-| `rm -rf <install-root>` | — | — | 全部清空 |
+| 命令 | 容器 | 数据卷（pg_data, redis_data, litellm_prom_data, grafana_data） | compose 声明的镜像 | `.env`, `.secrets_encryption_key`, `certs/`, `manifests/prometheus.yml` | 兄弟目录 `agent-platform-images-*/` 镜像包 |
+|---|---|---|---|---|---|
+| `./install.sh down` | 删除 | 保留 | 保留 | 保留 | 保留 |
+| `./install.sh status` | （不动，只看状态） | — | — | — | — |
+| `./uninstall.sh` | 删除 | **清空**（compose `down -v`） | 保留 | 保留 | 保留 |
+| `./uninstall.sh --purge` | 删除 | 清空 | **删除**（`--rmi all`） | **删除** | **保留** |
+| `./uninstall.sh --purge -y` | 同 `--purge`，跳过确认提示 | | | | |
 
 注意事项：
 
 - 数据卷在 docker 的命名卷存储里，不在你的 install-root 目录中。
-  `./uninstall.sh --purge` 只能在 compose 用 `docker compose down -v`
-  创建了卷的情况下才会清掉；如果你把 `pg_data` 改成了宿主机 bind mount，
-  得手动 `rm -rf`。
-- `.secrets_encryption_key` **任何**卸载脚本都不会删 —— 这是故意的，
-  因为丢了它会让 `platform_secrets` 里所有加密凭证变成无法解密的死数据。
-  卸载前请先备份。
-- 7 个 docker 镜像（~3 GB —— litellm / postgres / redis / prometheus /
-  backend / console / grafana）在卸载后会留在 docker image cache 里。
-  要回收磁盘：`docker image prune -a`（注意：这会清掉**所有**未被使用的
-  镜像，不只是我们的）。
+  `./uninstall.sh` 会加 `--volumes` 走 `docker compose down`，所以会清掉。
+  如果你把 `pg_data` 改成了宿主机 bind mount，得手动 `rm -rf`——`--purge`
+  不会动宿主 bind mount。
+- **`--purge` 会删除 `.secrets_encryption_key`**。这是有意且有破坏性的：
+  丢了它会让 `platform_secrets` 里所有加密凭证变成无法解密的死数据。
+  如果还需要恢复任何加密凭证，**执行 `--purge` 之前务必先备份**。
+- `agent-platform-images-*/` 目录在 install-root 的兄弟位置（不是
+  install-root 下），是运维从离线镜像包 tarball 解出来的。
+  **`--purge` 不会删它**——它是运维的部署资产，不是运行时状态。
+  保留它能让下一次 `./install.sh up` 直接复用，不用重新下载/解包。
+  想手动删的话：`rm -rf <flavor-root>/../agent-platform-images-*`。
+- `certs/` 下的 TLS 证书和 `manifests/tls.crt` / `manifests/tls.key`
+  （install.sh 把它们 stage 到 manifests/，让 compose 的相对路径
+  bind-mount 能解析）都会被 `--purge` 一起删掉。
 
 ---
 
@@ -286,7 +289,7 @@ docker compose -p agent-platform top backend
 
 保留数据，升级到新版本：
 
-1. `./uninstall.sh`（不带 `--purge`，保留数据卷）。
+1. `./install.sh down`（停容器，**保留数据卷和配置文件**）。
 2. 用新 tarball 替换 install-root 目录。
 3. **从备份恢复 `.env` 和 `.secrets_encryption_key`**，否则让 `install.sh`
    生成新的（这会让所有加密凭证失效，因为新 `SECRETS_ENCRYPTION_KEY` 跟

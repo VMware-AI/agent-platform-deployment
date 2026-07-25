@@ -5,11 +5,13 @@
 # what gets exercised.
 #
 # This is the `dc-standalone` flavor: control plane + litellm share a single
-# postgres (with `litellm_db` created on first boot via init-db.sh) and a single
-# redis. The shared litellm config + prometheus scrape config are bind-mounted
-# from ../config/ and ../grafana/ (one level up from this compose file's
-# manifests/ dir). install.sh always sets CONFIG_DIR=<flavor-root>/config, so
-# the same compose file works in both source tree and release tarball.
+# postgres (with `litellm_db` created on first boot via init-db.sh — bind-mounted
+# from ./init-db.sh, i.e. this compose file's dir) and a single redis. The
+# grafana dashboards + litellm config + rendered prometheus.yml all live
+# alongside this compose file in manifests/ and are bind-mounted with ./...
+# paths. install.sh renders the prometheus.yml from manifests/prometheus.yml.tmpl
+# with the LITELLM_API_KEY substituted in. The same compose file works in
+# both source tree and release tarball.
 #
 # Backend reaches postgres/redis via service names (same docker network), so
 # DATABASE_URL/REDIS_URL use `postgres:5432` and `redis:6379` — NOT 127.0.0.1,
@@ -60,11 +62,10 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/litellm_db
       LITELLM_LOG: "INFO"
     volumes:
-      # install.sh sets CONFIG_DIR=<flavor-root>/config (one level up from this
-      # compose file). The `../../common` fallback is kept so the file still
-      # works when invoked by hand from a sibling checkout, but install.sh
-      # always overrides it.
-      - ${CONFIG_DIR:-../../common}/litellm-config.yaml:/app/config.yaml:ro
+      # Litellm config lives next to this compose file (manifests/) — copied
+      # in by the Makefile from common/litellm-config.yaml. Operators can edit
+      # the per-flavor copy without touching the shared common/ source.
+      - ./litellm-config.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     restart: always
 
@@ -82,7 +83,7 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ../init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
+      - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentplatform_user} -d ${POSTGRES_DB:-agentplatform}"]
       interval: 3s
@@ -118,10 +119,10 @@ services:
     volumes:
       # Rendered at install time by install.sh from prometheus.yml.tmpl
       # (with the LITELLM_MASTER_KEY substituted into the Bearer credentials).
-      # The gitignored prometheus.yml lives one level up (flavor root), which
-      # is `<compose-dir>/../prometheus.yml` once the compose file lives in
-      # manifests/.
-      - ../prometheus.yml:/etc/prometheus/prometheus.yml
+      # The rendered file lives in this compose file's dir (= manifests/) —
+      # install.sh writes it to ${SCRIPT_DIR}/manifests/prometheus.yml
+      # alongside docker-compose.yml, so ./prometheus.yml resolves correctly.
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
       - litellm_prom_data:/prometheus
     # wget is built into the prometheus image; /-/ready is the standard
     # health endpoint. Without this block, downstream `depends_on:
@@ -258,9 +259,10 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       # Provisioning is read-only — operators edit files in the repo,
-      # not the container's filesystem.
-      - ../grafana/provisioning:/etc/grafana/provisioning:ro
-      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
+      # not the container's filesystem. Both bind-mounts live alongside
+      # this compose file in manifests/grafana/ — copied in by the Makefile.
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       # Persistence for grafana-internal state (dashboards saved via UI, users,
       # preferences). SQLite under /var/lib/grafana; survives container restarts.
       - grafana_data:/var/lib/grafana

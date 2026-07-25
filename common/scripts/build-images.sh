@@ -116,7 +116,10 @@ EOF
 echo ">>> tarring"
 TARBALL_NAME="$(basename "${RELEASE_DIR}")"
 TARBALL_DIR="$(dirname "${RELEASE_DIR}")"
-(cd "${TARBALL_DIR}" && tar -czf "${TARBALL_NAME}.tar.gz" "${TARBALL_NAME}")
+# COPYFILE_DISABLE=1 suppresses macOS ._* AppleDouble files;
+# --no-xattrs strips pax LIBARCHIVE.xattr.* headers so GNU tar on Linux
+# doesn't print "Ignoring unknown extended header keyword" warnings.
+(cd "${TARBALL_DIR}" && COPYFILE_DISABLE=1 tar --no-xattrs -czf "${TARBALL_NAME}.tar.gz" "${TARBALL_NAME}")
 
 echo ">>> built: ${TARBALL_DIR}/${TARBALL_NAME}.tar.gz"
 echo "    size: $(du -h "${TARBALL_DIR}/${TARBALL_NAME}.tar.gz" | awk '{print $1}')"
