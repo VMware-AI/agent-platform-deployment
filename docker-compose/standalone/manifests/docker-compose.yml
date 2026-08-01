@@ -53,9 +53,12 @@ services:
       timeout: 3s
       retries: 20
     ports:
-      # Loopback only — only the backend (in-network) talks to litellm. No
-      # reason to expose it on the host's external interface.
-      - "127.0.0.1:4000:4000"
+      # Bound to 0.0.0.0 — litellm is the data plane that downstream agents
+      # (other hosts, external integrations) reach directly, so it must be
+      # reachable on the host's external interface. EXTERNAL_IP enforces the
+      # host's own IP is set to a real address (rejects loopback / 0.0.0.0),
+      # and the firewall is expected to gate who can hit :4000.
+      - "0.0.0.0:4000:4000"
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
