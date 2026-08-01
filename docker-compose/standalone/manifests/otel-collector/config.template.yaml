@@ -1,0 +1,44 @@
+# OTel Collector for requestlog ingest.
+# Path: deploy/otel-collector/config.template.yaml (template form — envsubst
+#       expands ${VAR} at host-side render time; the rendered copy lands at
+#       deploy/otel-collector/config.yaml).
+#
+# Frequency params (all env-tunable, see deploy/otel-collector/env.example):
+#   OTEL_BATCH_TIMEOUT    default 1s    — max dwell before flushing a partial batch
+#   OTEL_BATCH_SIZE       default 1000  — flush trigger when N spans accumulate
+#   OTEL_FILE_MAX_MB      default 100   — rotate jsonl when this large
+#   OTEL_FILE_MAX_DAYS    default 1     — rotate jsonl after this many days
+#   OTEL_FILE_MAX_BACKUPS default 3     — keep at most this many rolled files
+#
+# End-to-end latency = OTEL_BATCH_TIMEOUT + Backend scan interval (~5s default).
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    timeout: ${OTEL_BATCH_TIMEOUT:-1s}
+    send_batch_size: ${OTEL_BATCH_SIZE:-1000}
+
+exporters:
+  file/requestlog:
+    path: /shared/requestlog-spans.jsonl
+    rotation:
+      max_megabytes: ${OTEL_FILE_MAX_MB:-100}
+      max_days: ${OTEL_FILE_MAX_DAYS:-1}
+      max_backups: ${OTEL_FILE_MAX_BACKUPS:-3}
+
+service:
+  telemetry:
+    logs:
+      level: info
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/requestlog]

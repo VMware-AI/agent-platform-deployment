@@ -45,6 +45,13 @@ litellm_settings:
   # deprecated success_callbacks / failure_callbacks pair).
   callbacks:
     - prometheus
+    - otel # request-log ingest: legacy otel path. MUST be paired with
+          # docker-compose.yml's OTEL_EXPORTER_OTLP_ENDPOINT — LiteLLM v1.89.4
+          # has TWO independent otel paths; only when both are configured do
+          # ALL spans reach otel-collector.
+  otel:
+    # MUST MATCH docker-compose.yml OTEL_EXPORTER_OTLP_ENDPOINT.
+    endpoint: http://otel-collector:4318
   json_logs: true
   request_timeout: 20
   cache: true

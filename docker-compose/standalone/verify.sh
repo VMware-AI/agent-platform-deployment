@@ -30,9 +30,29 @@ check_http() {
 
 echo "verify: dc-standalone"
 for c in litellm postgres redis litellm-prometheus \
-         agent-platform-backend agent-platform-console grafana; do
+         agent-platform-backend agent-platform-console grafana otel-collector; do
   check_container_up "$c"
 done
+
+# otel-collector OTLP/HTTP receiver — probe the TCP port only (no
+# /-/ready endpoint exposed; the contrib image is distroless). A bare
+# curl POST to /v1/traces returns 400/415 (collector parses the empty
+# body and rejects). A connection refused means the collector isn't
+# accepting traffic.
+otelp_probe="$(curl -sS -o /dev/null -w '%{http_code}' \
+  --max-time 3 -X POST -H 'Content-Type: application/x-protobuf' \
+  --data-binary '' http://127.0.0.1:4318/v1/traces 2>/dev/null || echo 000)"
+case "${otelp_probe}" in
+  4*|5*) echo "  ✓ otel-collector OTLP/HTTP receiver listening on 127.0.0.1:4318 (probe=${otelp_probe})" ;;
+  *)     echo "  ✗ otel-collector OTLP/HTTP receiver not reachable (probe=${otelp_probe})"; fail=1 ;;
+esac
+# jsonl smoke — warning (not failure) on a fresh install with no requests yet.
+SHARED_JSONL="${SCRIPT_DIR}/manifests/shared-spans/requestlog-spans.jsonl"
+if [[ -f "${SHARED_JSONL}" && -s "${SHARED_JSONL}" ]]; then
+  echo "  ✓ requestlog jsonl present (${SHARED_JSONL})"
+else
+  echo "  ⚠ requestlog jsonl missing or empty (${SHARED_JSONL}) — fire a litellm request to populate"
+fi
 
 check_http "http://localhost:4000/health/liveliness" "litellm liveliness"
 # Prom + console + grafana are bound to EXTERNAL_IP (not loopback) when

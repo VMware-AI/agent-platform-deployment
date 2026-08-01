@@ -14,7 +14,14 @@ check health, update config, and tear down. The narrative quickstart is in
 > ├── .env.example
 > ├── prometheus.yml.tmpl                ← install.sh renders this → ./prometheus.yml
 > ├── config/                              ← litellm-config.yaml (no prometheus.yml here)
-> ├── manifests/docker-compose.yml + init-db.sh
+> ├── manifests/
+> │   ├── docker-compose.yml + init-db.sh
+> │   ├── grafana/
+> │   ├── otel-collector/
+> │   │   ├── config.template.yaml        ← install.sh renders this → ./config.yaml
+> │   │   ├── env.example                 ← copy to ./env to override OTEL_* knobs
+> │   │   └── README.md
+> │   └── shared-spans/.gitkeep           ← runtime jsonl lives here (gitignored)
 > └── scripts/preflight.sh + load-images.sh
 > ```
 >
@@ -258,6 +265,102 @@ Common failures and where to look first:
 | Console shows HTTPS cert warning | Self-signed — expected. Pre-place your cert at `SSL_CERT_PATH` / `SSL_KEY_PATH` to silence. |
 | litellm returns 500 on `/key/generate` | `docker compose logs litellm` (DB schema not migrated — first boot takes ~10s) |
 | Prometheus 502 on scrape | `docker compose logs litellm-prometheus` (config syntax error in `prometheus.yml` — re-installed every run from `prometheus.yml.tmpl`) |
+| Console `/observability/requests` shows no data | `docker compose logs otel-collector` (collector down — also `requestlog_spans` symlink?) + `ls -lh manifests/shared-spans/` (jsonl growing?) + `docker compose logs backend | grep requestlog` |
+
+### 6.1. Request-log ingest (LiteLLM → OTel → backend → request_logs)
+
+The "Request Log" page in the console reads from the `request_logs`
+table. The backend populates it via a file-ingest worker that tails
+`requestlog-spans.jsonl`, written by the `otel-collector` container to
+its own `/shared` directory (host path:
+`manifests/shared-spans/requestlog-spans.jsonl`).
+
+The OTel collector receives spans from LiteLLM's `otel_v2` callback.
+For that callback to fire, **both** `litellm_settings.callbacks: [otel]`
+in [manifests/litellm-config.yaml](../docker-compose/standalone/manifests/litellm-config.yaml)
+**and** `OTEL_EXPORTER_OTLP_ENDPOINT` in
+[manifests/docker-compose.yml](../docker-compose/standalone/manifests/docker-compose.yml)
+must point at the collector — they're independent code paths in
+LiteLLM v1.89.4; if either is missing, roughly half the spans vanish.
+
+#### Architecture & paths
+
+| Layer | Path / endpoint |
+|---|---|
+| Backend env | `REQUESTLOG_SHARED_DIR=/shared` (hardcoded in compose; the host path is `./shared-spans` mounted to `/shared` in both the otel-collector and the backend containers) |
+| otel-collector → host | `./shared-spans:/shared` (docker-compose bind-mount on **both** the `otel-collector` and `backend` services — same host dir, same in-container path) |
+| otel-collector receivers | OTLP/gRPC `127.0.0.1:4317`, OTLP/HTTP `127.0.0.1:4318` |
+| Backend worker | `internal/requestlog/file_ingest.go` (scan every `REQUESTLOG_INGEST_INTERVAL_SECONDS`, batch `REQUESTLOG_INGEST_BATCH_SIZE`) |
+| Retention | daily cleanup, hardcoded `30 * 24h`; cadence `REQUESTLOG_RETENTION_INTERVAL_HOURS` |
+| Dead-letter | malformed spans → `requestlog_deadletters` table; inspect via `SELECT * FROM requestlog_deadletters ORDER BY created_at DESC LIMIT 10` |
+
+#### Quick verification
+
+1. Confirm the otel-collector container is up:
+   `docker compose -p agent-platform ps otel-collector` (in the
+   flavor root).
+2. Confirm the shared jsonl is being written:
+   `ls -lh manifests/shared-spans/` — should show
+   `requestlog-spans.jsonl` (growing) and possibly
+   `requestlog-spans.jsonl.processed` (worker has ingested it).
+3. Confirm the backend is reading it — the backend log should show
+   `[requestlog] shared-dir OK (…)` at startup and periodic
+   `[requestlog] ingestFile scan done: N lines, N usable, N errors`.
+4. Fire a chat-completion through LiteLLM (the demo page or curl):
+   ```bash
+   curl -X POST http://localhost:4000/v1/chat/completions \
+     -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+     -H 'Content-Type: application/json' \
+     -d '{"model":"gpt-3.5-turbo","messages":[{"role":"user","content":"hi"}]}'
+   ```
+5. Within ~10s, the row appears in `request_logs` and the console
+   `/observability/requests` page reflects it.
+
+#### Tuning
+
+| Knob | Env var (in `manifests/otel-collector/env`) | Default | Effect |
+|---|---|---|---|
+| OTel flush frequency | `OTEL_BATCH_TIMEOUT` | `1s` | Lower = less latency, more I/O |
+| OTel flush size | `OTEL_BATCH_SIZE` | `1000` | Higher = fewer file flushes |
+| jsonl rotation size | `OTEL_FILE_MAX_MB` | `100` | Roll jsonl when this large |
+| jsonl rotation age | `OTEL_FILE_MAX_DAYS` | `1` | Roll jsonl after this many days |
+| jsonl backups kept | `OTEL_FILE_MAX_BACKUPS` | `3` | Older rolled files are deleted |
+| Worker scan interval | `REQUESTLOG_INGEST_INTERVAL_SECONDS` | `5` | Lower = less latency, more CPU |
+| Worker batch size | `REQUESTLOG_INGEST_BATCH_SIZE` | `100` | Higher = fewer DB transactions |
+| Backend ingest startup | `REQUESTLOG_INGEST_MODE` | `warn` | `warn`/`fail`/`off` — `fail` refuses backend boot when shared dir is unreachable |
+| Retention window | *(hardcoded)* | `30 days` | Change in `internal/requestlog/retention.go:21` |
+| Retention scan cadence | `REQUESTLOG_RETENTION_INTERVAL_HOURS` | `24` | |
+
+To change OTel knobs, edit `manifests/otel-collector/env` and re-run
+`./install.sh up` — the script regenerates `manifests/otel-collector/config.yaml`
+from the template. See
+[manifests/otel-collector/README.md](../docker-compose/standalone/manifests/otel-collector/README.md)
+for the full local config story.
+
+#### Troubleshooting
+
+- **No rows in `request_logs`?**
+  1. `docker compose -p agent-platform logs otel-collector | grep -i error` — should be empty.
+  2. `docker compose -p agent-platform exec otel-collector ls /shared/` — should show `.jsonl` files.
+  3. `docker compose -p agent-platform logs backend | grep requestlog` — should show successful scan ticks.
+  4. `SELECT * FROM requestlog_deadletters ORDER BY created_at DESC LIMIT 10`
+     in the backend's Postgres — any malformed spans.
+- **Backend startup warns about shared-dir?**
+  - Confirm the same path is visible to both processes: both the
+    `otel-collector` and `backend` services bind-mount
+    `./shared-spans:/shared`, so they share the same in-container
+    path automatically.
+  - Quick test: `ls "$REQUESTLOG_SHARED_DIR"` (host) and
+    `docker compose -p agent-platform exec otel-collector ls /shared/` should
+    show the same files.
+  - Set `REQUESTLOG_INGEST_MODE=fail` to make the backend refuse to
+    start on misconfiguration, surfacing the issue immediately instead
+    of at the next span.
+- **OTel collector exits after start?**
+  The image is distroless (no shell, no healthcheck). Check
+  `docker compose -p agent-platform logs otel-collector` — the most
+  common cause is a malformed `config.yaml` after editing `env`; re-run
+  `./install.sh up` to regenerate.
 
 ---
 
@@ -325,12 +428,21 @@ docker compose -p agent-platform up -d
 ├── README.md, dc-standalone-operations.md
 ├── manifest.yaml
 ├── prometheus.yml.tmpl                   # source for the rendered config
-├── prometheus.yml                        # generated; gitignored; mode 600
+├── prometheus.yml                        # generated; gitignored; mode 644
 ├── config/
 │   └── litellm-config.yaml
 ├── manifests/
 │   ├── docker-compose.yml
-│   └── init-db.sh
+│   ├── init-db.sh
+│   ├── grafana/
+│   ├── otel-collector/
+│   │   ├── config.template.yaml          # template; rendered → ./config.yaml on install
+│   │   ├── env.example                   # source for ./env (overrides)
+│   │   ├── env                           # generated on first run; gitignored
+│   │   ├── config.yaml                   # rendered; gitignored; mode 644
+│   │   └── README.md
+│   └── shared-spans/                     # runtime jsonl (otel-collector writes, backend reads)
+│       └── .gitkeep                      # dir lives in git; jsonl contents gitignored
 └── scripts/…
 
 # Docker state (NOT in <install-root>):

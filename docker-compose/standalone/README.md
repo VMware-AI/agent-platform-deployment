@@ -11,6 +11,7 @@ The `dc-standalone` flavor brings up **the whole stack on one host**:
 | Redis | `quay.io/vmware-ai/redis:7` | `6379` | `redis:6379` |
 | Prometheus (litellm scrape, Bearer auth) | `quay.io/vmware-ai/prometheus:v3.5.4` | `9090` | `litellm-prometheus:9090` |
 | **Grafana** (auto-provisioned LiteLLM dashboard) | `quay.io/vmware-ai/grafana:10.4.0` | `3000` | `grafana:3000` |
+| **OTel collector** (requestlog ingest — drops spans onto shared jsonl the backend tails) | `quay.io/vmware-ai/opentelemetry-collector-contrib:0.110.0` | `4317` (gRPC) + `4318` (HTTP) — loopback only | `otel-collector:4317/4318` |
 
 Backend pushes models/keys to litellm via the admin API (`/model/new`,
 `/key/generate`) — so the gateway config stays minimal (master key + DB) and
@@ -136,6 +137,29 @@ Vite dev server for end-to-end testing. Just open the console URL above.
    ```
    A real minimax completion = the full path (UI → backend → litellm → minimax)
    works.
+
+## 2.1. Request-log ingest
+
+The **Request Log** page in the console (`/observability/requests`) is
+populated by an end-to-end pipeline that lands spans from LiteLLM into
+the `request_logs` table. Spans flow:
+
+```
+LiteLLM otel_v2 callback
+  → otel-collector (file exporter)
+    → manifests/shared-spans/requestlog-spans.jsonl
+      → backend's requestlog file_ingest worker
+        → request_logs table
+```
+
+The OTel collector + shared jsonl are auto-created by `install.sh` (the
+config is rendered from `manifests/otel-collector/config.template.yaml`
+on every `up`). Operators don't have to do anything — once the stack is
+up, fire any chat-completion and within ~10s the row appears.
+
+For the full operator guide (architecture, verification steps, tuning
+knobs, troubleshooting), see
+**[dc-standalone-operations.md §6.1](../../docs/dc-standalone-operations.md#61-request-log-ingest-litellm--otel--backend--request_logs)**.
 
 ## 3. Console dev mode (optional)
 

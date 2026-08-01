@@ -58,6 +58,9 @@ WARNING: --purge will permanently delete:
       ${SCRIPT_DIR}/manifests/prometheus.yml
       ${SCRIPT_DIR}/manifests/tls.crt
       ${SCRIPT_DIR}/manifests/tls.key
+      ${SCRIPT_DIR}/manifests/otel-collector/config.yaml
+      ${SCRIPT_DIR}/manifests/otel-collector/env
+      ${SCRIPT_DIR}/manifests/shared-spans/    # runtime jsonl — wipe
 
   This cannot be undone. Losing .secrets_encryption_key will strand every
   encrypted credential (rotate key BEFORE purging if you need to recover).
@@ -91,6 +94,12 @@ if [[ ${PURGE} -eq 1 ]]; then
   # manifests/ so docker-compose (which resolves relative paths from its own
   # dir) can bind-mount them. Remove any that were staged this way.
   rm -f  "${SCRIPT_DIR}/manifests/tls.crt" "${SCRIPT_DIR}/manifests/tls.key"
+  # OTel collector — install.sh renders config.yaml from config.template.yaml
+  # and creates env from env.example on first run.
+  rm -f  "${SCRIPT_DIR}/manifests/otel-collector/config.yaml"
+  rm -f  "${SCRIPT_DIR}/manifests/otel-collector/env"
+  # Runtime jsonl — bind-mounted host dir; wipe so the next install starts clean.
+  rm -rf "${SCRIPT_DIR}/manifests/shared-spans"
 
   # Intentionally do NOT remove "${SCRIPT_DIR}/../agent-platform-images-*/":
   # that's the offline image-bundle dir the operator extracted alongside the

@@ -61,6 +61,25 @@ services:
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/litellm_db
       LITELLM_LOG: "INFO"
+      # Enable LiteLLM's otel_v2 callback (v1.89.4+): the legacy `otel`
+      # callback is a no-op by default — the otel_v2 logger reads
+      # OTEL_EXPORTER_OTLP_ENDPOINT/PROTOCOL and only registers a
+      # TracerProvider when this flag is on. Without it the otel
+      # callback name in callbacks: is silent and no spans reach
+      # otel-collector.
+      LITELLM_OTEL_V2: "true"
+      # Standard OTEL SDK envs; consumed by opentelemetry-exporter-otlp
+      # inside litellm's otel_v2 to wire the BatchSpanProcessor.
+      OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf"
+      # MUST MATCH manifests/litellm-config.yaml `litellm_settings.otel.endpoint`
+      # — LiteLLM v1.89.4 has TWO independent otel paths: the legacy `otel`
+      # callback (litellm_settings.callbacks) reads config.yaml's endpoint;
+      # the otel_v2 SDK path (this var) reads OTEL_EXPORTER_OTLP_ENDPOINT.
+      # Both must agree, otherwise half the spans land in a black hole.
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+      # Force the BatchSpanProcessor to flush quickly so tests don't have
+      # to wait the default 5s schedule_delay.
+      OTEL_BSP_SCHEDULE_DELAY: "1000"
     volumes:
       # Litellm config lives next to this compose file (manifests/) — copied
       # in by the Makefile from common/litellm-config.yaml. Operators can edit
@@ -196,6 +215,17 @@ services:
       AGENT_KEEP_VERSIONS: ${AGENT_KEEP_VERSIONS-}
       AGENT_USER: ${AGENT_USER-}
       ENV_SCOPE_ENABLED: ${ENV_SCOPE_ENABLED-}
+      # Request-log ingest — reads the jsonl written by the otel-collector
+      # service into the bind-mounted ./shared-spans dir. REQUESTLOG_SHARED_DIR
+      # is hardcoded /shared here (matches backend's deploy/README.md §5 Form A);
+      # to change the host path, edit the backend `volumes:` block below.
+      REQUESTLOG_SHARED_DIR: /shared
+      REQUESTLOG_INGEST_MODE: ${REQUESTLOG_INGEST_MODE:-warn}
+    volumes:
+      # Shared jsonl — same path the otel-collector writes into (./shared-spans
+      # bind-mount on the otel-collector side). The backend's requestlog
+      # file_ingest worker reads this dir at REQUESTLOG_INGEST_INTERVAL_SECONDS.
+      - ./shared-spans:/shared
     restart: always
 
   # ---------------------------------------------------------------------------
@@ -272,6 +302,40 @@ services:
       timeout: 5s
       retries: 10
     restart: always
+
+  # ---------------------------------------------------------------------------
+  # OTel Collector — receives LiteLLM otel-callback spans and writes them to
+  # /shared/requestlog-spans.jsonl. The backend's requestlog file_ingest
+  # worker reads from the same shared host dir (./shared-spans bind-mount).
+  # See docs/dc-standalone-operations.md §6 for the operator guide, and
+  # manifests/otel-collector/README.md for the config/env knobs.
+  # ---------------------------------------------------------------------------
+  otel-collector:
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${OTEL_IMAGE:-opentelemetry-collector-contrib:0.110.0}
+    container_name: otel-collector
+    # The otel-contrib image is distroless (no shell, no envsubst, no wget/curl)
+    # and its ENTRYPOINT is the collector binary. We render the template on the
+    # host (see install.sh's "render otel-collector config" block) and mount
+    # the resolved config directly — only override the --config path here.
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+      - ./shared-spans:/shared
+    ports:
+      # Loopback only — matches litellm/postgres/redis convention (no
+      # reason to expose OTel receivers on the host's external interface).
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      litellm:
+        condition: service_healthy
+    restart: always
+    # No healthcheck — the otel/opentelemetry-collector-contrib image is distroless
+    # (no shell, no wget, no curl). The otel health_check extension lives on a port
+    # (default :13133) but we don't want to bake that into the container just to
+    # gate compose startup. The 30s startup window after the dep gate opens is
+    # generous enough — if the collector exits after start, that's the worker's
+    # log surface, not compose's concern.
 
 volumes:
   pg_data:

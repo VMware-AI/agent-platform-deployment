@@ -28,6 +28,19 @@ k8s/**/.secrets_encryption_key
 !**/prometheus.yml.tmpl
 docker-compose/standalone/.config/
 
+# Rendered otel-collector config (host-side; mirrors the prometheus.yml pattern).
+# install.sh renders config.yaml from config.template.yaml using values from
+# `env`. The rendered config + the operator's `env` overrides are host-local
+# state, never committed.
+**/otel-collector/config.yaml
+!**/otel-collector/config.template.yaml
+**/otel-collector/env
+# Runtime jsonl state — bind-mount target; never commit contents.
+# The dir itself lives in git (via .gitkeep) so compose-relative bind-mounts
+# resolve on a fresh checkout; runtime jsonl files are gitignored.
+docker-compose/**/shared-spans/*
+!**/shared-spans/.gitkeep
+
 # --- generated TLS certs (install.sh writes them on first run) ---
 # Self-signed or operator-provided — either way, never commit. Host-side
 # paths default to ./certs/tls.{crt,key} inside the flavor directory.

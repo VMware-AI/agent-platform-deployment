@@ -35,3 +35,9 @@ quay.io/vmware-ai/prometheus:v3.5.4
 # datasource. Refresh to a new version: deploy/sync_grafana_image.sh
 # SRC_TAG=<new> DST_TAG=<new> ./sync_grafana_image.sh (in agent-platform-backend).
 quay.io/vmware-ai/grafana:10.4.0
+
+# ---- Request-log ingest ----
+# OTel collector that tails LiteLLM spans → shared jsonl → backend's
+# requestlog file_ingest worker → request_logs table. Mirrored from
+# docker.io/otel/opentelemetry-collector-contrib:0.110.0.
+quay.io/vmware-ai/opentelemetry-collector-contrib:0.110.0

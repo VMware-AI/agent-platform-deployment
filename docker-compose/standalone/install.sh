@@ -3,9 +3,10 @@
 #
 # Layout: install.sh + verify.sh + uninstall.sh + manifest.yaml + .env.example
 # + certs/ live at the flavor root. The compose file, init-db.sh, grafana/,
-# the prometheus.yml template, the litellm config, and the rendered
-# prometheus.yml all live under manifests/ (alongside docker-compose.yml so
-# compose's relative bind-mounts resolve cleanly with ./... paths). Helper
+# the prometheus.yml template, the litellm config, the rendered prometheus.yml,
+# the otel-collector template + env + rendered config, and the runtime
+# shared-spans/ jsonl dir all live under manifests/ (alongside docker-compose.yml
+# so compose's relative bind-mounts resolve cleanly with ./... paths). Helper
 # scripts (symlinks → ../../common/scripts/) live in scripts/. The same
 # layout applies to both the source tree checkout and the released tarball.
 #
@@ -67,7 +68,8 @@ done
 #     install.sh, verify.sh, uninstall.sh, manifest.yaml, .env.example, certs/
 #     manifests/   (docker-compose.yml, init-db.sh, grafana/,
 #                   prometheus.yml.tmpl + rendered prometheus.yml,
-#                   litellm-config.yaml)
+#                   litellm-config.yaml, otel-collector/{config.template.yaml,
+#                   env.example, rendered config.yaml + env}, shared-spans/)
 #     scripts/     (symlinks → ../../common/scripts/{preflight,load-images,generate-secrets}.sh)
 HELPERS_DIR="${SCRIPT_DIR}/scripts"
 COMPOSE_FILE="${SCRIPT_DIR}/manifests/docker-compose.yml"
@@ -245,7 +247,6 @@ ensure_secret() {
     # User-facing password fields need mixed case + digits (backend enforces
     # upper+lower+digit complexity). base64 gives mixed case + digits + a few
     # symbols; strip the symbols to keep the value shell-safe in .env.
-    ADMIN_BOOTSTRAP_PASSWORD) val="$(openssl rand -base64 24 | tr -d '/+=' | head -c 24)" ;;
     LITELLM_MASTER_KEY)         val="sk-local-$(openssl rand -base64 24 | tr -d '/+=' | head -c 24)" ;;
     # Cryptographic keys don't have a complexity policy (they're not user passwords).
     LITELLM_SALT_KEY)         val="$(openssl rand -hex 24)" ;;
@@ -265,7 +266,6 @@ ensure_secret() {
 ensure_secret LITELLM_MASTER_KEY
 ensure_secret LITELLM_SALT_KEY
 ensure_secret POSTGRES_PASSWORD
-ensure_secret ADMIN_BOOTSTRAP_PASSWORD
 ensure_secret SECRETS_ENCRYPTION_KEY
 
 # docker-compose's `${VAR:-default}` only falls back to default when VAR is
@@ -467,6 +467,63 @@ chmod 644 "${PROM_OUT}"   # must be world-readable: the prometheus container run
                            # value already in .env (mode 600 but readable by sudo),
                            # so the extra read exposure is marginal.
 
+# ---------- render otel-collector config from template ----------
+# Same algorithm as backend's deploy/start_litellm_and_db.sh:
+#   1) Create otel-collector/env from env.example if missing
+#   2) Build a sed script from every OTEL_*=value line in env (skip
+#      comments / blanks / non-OTEL keys)
+#   3) Pass 1: substitute ${OTEL_KEY} → value from env
+#      Pass 2: collapse any remaining ${VAR:-default} → default
+#      (handles keys whose env value is left commented — the template's
+#       built-in default takes over)
+#   4) Write manifests/otel-collector/config.yaml; compose bind-mounts
+#      it as /etc/otelcol/config.yaml:ro.
+# Re-renders on every install.sh up so a tuned value in env is picked
+# up automatically (operator still has to restart the otel-collector
+# container — install.sh up does that since the config is bind-mounted
+# read-only and the collector doesn't watch for changes).
+OTEL_DIR="${SCRIPT_DIR}/manifests/otel-collector"
+if [[ -f "${OTEL_DIR}/config.template.yaml" ]]; then
+  if [[ ! -f "${OTEL_DIR}/env" ]]; then
+    echo ">>> creating ${OTEL_DIR}/env from env.example (defaults only — edit to override)"
+    cp "${OTEL_DIR}/env.example" "${OTEL_DIR}/env"
+  fi
+  # Build a sed script: for each OTEL_*=value line in env, replace
+  # ${KEY} with the value. Append an extra newline to guard against
+  # env files that omit the trailing one (POSIX says they should, but
+  # being defensive costs one extra line; `read` otherwise silently
+  # drops the last unterminated line).
+  TMP_SED="$(mktemp -t otel-render.XXXXXX)"
+  trap 'rm -f "${TMP_SED}"' EXIT
+  : > "${TMP_SED}"
+  OVERRIDE_COUNT=0
+  while IFS='=' read -r key val; do
+    key="${key#"${key%%[![:space:]]*}"}"
+    [[ -z "${key}" || "${key}" == \#* ]] && continue
+    [[ "${key}" =~ ^OTEL_[A-Z0-9_]+$ ]] || continue
+    printf 's|${%s}|%s|g\n' "${key}" "${val}" >> "${TMP_SED}"
+    OVERRIDE_COUNT=$((OVERRIDE_COUNT + 1))
+  done < <(cat "${OTEL_DIR}/env"; printf '\n')
+  echo ">>> rendering ${OTEL_DIR}/config.yaml from template (overrides=${OVERRIDE_COUNT})"
+  sed -f "${TMP_SED}" "${OTEL_DIR}/config.template.yaml" \
+    | sed -E 's|\$\{[A-Z_][A-Z0-9_]*:-([^}]*)\}|\1|g' \
+    > "${OTEL_DIR}/config.yaml"
+  chmod 644 "${OTEL_DIR}/config.yaml"   # otel-collector reads it; harmless to be world-readable
+  rm -f "${TMP_SED}"
+  trap - EXIT
+else
+  echo "ERROR: ${OTEL_DIR}/config.template.yaml not found" >&2
+  echo "       (Makefile should package it alongside the tarball)" >&2
+  exit 1
+fi
+
+# ---------- ensure shared-spans/ runtime dir ----------
+# Bind-mounted into the otel-collector (write) and the backend (read) at
+# /shared. install.sh creates it on first run so compose up doesn't fail
+# with a missing-host-dir error on a fresh checkout.
+mkdir -p "${SCRIPT_DIR}/manifests/shared-spans"
+chmod 755 "${SCRIPT_DIR}/manifests/shared-spans"
+
 # ---------- apply ----------
 # Bring the stack up. The compose file uses only `./...` bind-mount paths
 # relative to its own dir (= ${SCRIPT_DIR}/manifests/), so no per-flavor
@@ -525,6 +582,12 @@ cat <<EOF
    Prometheus (externally exposed):            http://${BANNER_IP}:9090/
      (bind IP follows BIND_IP; scrape :9090/metrics)
 
+   OTel collector (loopback only):            http://localhost:4318 (OTLP/HTTP), :4317 (gRPC)
+     shared jsonl:   ${SCRIPT_DIR}/manifests/shared-spans/requestlog-spans.jsonl
+     Backend's requestlog file_ingest worker reads this same path
+     (REQUESTLOG_SHARED_DIR=/shared). To tune batch/rotation knobs,
+     edit manifests/otel-collector/env and re-run ./install.sh up.
+
    Postgres (loopback only):                  localhost:5433  (user=${POSTGRES_USER:-agentplatform_user}, db=${POSTGRES_DB:-agentplatform})
    Redis    (loopback only):                  localhost:6379
 
@@ -547,7 +610,9 @@ cat <<EOF
    ./install.sh down     # stop containers, keep volumes
    ./install.sh status   # show container state
    ./uninstall.sh        # stop containers + WIPE named volumes (was: ./install.sh clean)
-   ./uninstall.sh --purge   # + remove compose images (from docker cache) + delete .env / certs/ / prometheus.yml
+   ./uninstall.sh --purge   # + remove compose images (from docker cache) + delete .env / certs/ /
+                            #   manifests/prometheus.yml / manifests/otel-collector/{config.yaml,env} /
+                            #   manifests/shared-spans/ runtime jsonl
                             # NOTE: --purge keeps the offline image-bundle dir (../agent-platform-images-*/)
    ./uninstall.sh --purge -y  # skip the --purge confirmation prompt
 ────────────────────────────────────────────────────────────
