@@ -5,12 +5,12 @@ All notable changes to this deployment repository will be documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.1] - 2026-08-05
 
 ### Changed
 - **Self-contained per-flavor release tarballs**. The single monolithic
-  `agent-platform-<v>.tar.gz` has been replaced by **5 separate tarballs**:
-  - `agent-platform-images-<v>.tar.gz` — offline image bundle
+  `agent-platform-<v>.tar.gz` has been replaced by **4 separate tarballs**,
+  one per deployment flavor:
   - `agent-platform-dc-standalone-<v>.tar.gz`
   - `agent-platform-dc-distribution-<v>.tar.gz`
   - `agent-platform-k8s-standalone-<v>.tar.gz` (helm-based)
@@ -18,9 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Each per-flavor tarball is **fully self-contained**: `install.sh`,
   `verify.sh`, `uninstall.sh`, `manifest.yaml`, `.env.example`,
   `config/` (litellm-config, prometheus), `manifests/`, `scripts/` —
-  everything the operator needs is at the tarball root. The image bundle
-  ships separately and is auto-discovered as a sibling
-  (`../images/images.tar.gz`).
+  everything the operator needs is at the tarball root.
+  - **Note**: this release ships **no offline image bundle**. `install.sh`
+    pulls the images listed in `origin-images-list.txt` directly from
+    `quay.io/vmware-ai/<image>`; target hosts must have registry access.
+    The `make package-images*` targets are retained for future releases
+    that re-introduce the bundle.
 - **Per-flavor install.sh / verify.sh / uninstall.sh scripts** — 4
   distinct, purpose-built scripts (no `--flavor` flag, no shared
   multi-flavor dispatcher). k8s-* scripts use `helm template | kubectl
@@ -46,11 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Chart.yaml + templates + values files. Two values overlays exist per
   chart (one for the local flavor, one kept for symmetry with the
   sibling flavor). `k8s/helm/` is gone.
-- **`Makefile` rewritten** around the 5-tarball model: new targets
-  `package-images`, `package-dc-standalone`, `package-dc-distribution`,
+- **`Makefile` rewritten** around the per-flavor tarball model: new targets
+  `package-dc-standalone`, `package-dc-distribution`,
   `package-k8s-standalone`, `package-k8s-ha`, `package-all` (alias for
-  `package`). `lint-yaml` / `lint-helm` targets removed (their ruby
-  validators were build-time-only and never shipped).
+  `package`). The `package-images-amd64` / `package-images-arm64` targets
+  and `package-images` wrapper remain wired up for future releases but
+  are not part of `package-all` for v0.0.1. `lint-yaml` / `lint-helm`
+  targets removed (their ruby validators were build-time-only and never
+  shipped).
 
 ### Removed
 - `release/scripts/{install,verify,uninstall}.sh` (replaced by 4
@@ -80,8 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     to both `.secrets_encryption_key` and `.env`).
 - **Bundled images**: `quay.io/vmware-ai/agent-platform-backend:latest` and
   `quay.io/vmware-ai/agent-platform-console:latest` added to
-  `origin-images-list.txt` so `make package-images` includes them in
-  `images/images.tar.gz` for offline installs.
+  `origin-images-list.txt` so `install.sh` pulls them from the registry
+  alongside the other images.
 
 ### Changed
 - `release/scripts/install.sh` post-install banner for `dc-standalone` /
