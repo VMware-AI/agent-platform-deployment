@@ -97,50 +97,107 @@ from a single source tree.
 
 ```bash
 make help                       # list all targets
-make package-images-amd64      # build linux/amd64 offline image bundle
-make package-images-arm64      # build linux/arm64 offline image bundle
-make package-images            # build BOTH per-arch offline image bundles
 make package-dc-standalone     # build dc-standalone self-contained tarball
 make package-dc-distribution   # build dc-distribution self-contained tarball
 make package-k8s-standalone    # build k8s-standalone self-contained tarball (helm-based)
 make package-k8s-ha            # build k8s-ha self-contained tarball (helm-based)
-make package-all               # build all 6 tarballs (2 image bundles + 4 flavors)
+make package-all               # build all 4 per-flavor tarballs
+# Optional — build your OWN offline image bundle if you need one
+make package-images-amd64      # build linux/amd64 offline image bundle (from origin-images-list.txt)
+make package-images-arm64      # build linux/arm64 offline image bundle (from origin-images-list.txt)
+make package-images            # build BOTH per-arch offline image bundles
 make clean                     # rm -rf dist/ and /tmp/render
 ```
 
 Each per-flavor tarball is **fully self-contained**: extract → `cp .env.example .env`
-→ edit → `./install.sh`. The image bundle is shipped as **two per-arch
-tarballs** (`...-amd64.tar.gz` and `...-arm64.tar.gz`); on the target host
-extract the one matching `uname -m` and pass `--images=<path>` to install.sh.
+→ edit → `./install.sh`.
+
+> 📦 **This release does NOT ship an offline image bundle.** The default
+> install path pulls images directly from `quay.io/vmware-ai/<image>` at
+> install time — the target host must have registry access.
+>
+> If you need an offline / air-gapped install, build your own bundle on a
+> host that has `quay.io` access, using the canonical image list as input.
+> Pick the per-arch bundle matching your target host (`amd64` for x86_64,
+> `arm64` for aarch64), extract it as a sibling of the flavor tarball, and
+> pass `--images=<path-to-images.tar.gz>` to `install.sh`. See
+> [**Offline install**](#offline-install-build-your-own-image-bundle) below.
 
 ## Install on a target machine
 
-Pick the image bundle matching the target host's arch (amd64 = x86_64,
-arm64 = aarch64), extract it as a sibling of the flavor tarball, and pass
-`--images=` to install.sh so it loads from the right arch:
+### Online install (default)
+
+Target host must be able to reach `quay.io`. Extract the flavor tarball
+and run install.sh — it pulls all images from the registry as part of
+the install:
 
 ```bash
-# Pick by host arch.
-case "$(uname -m)" in
-  x86_64)  IMG_ARCH=amd64 ;;
-  aarch64|arm64) IMG_ARCH=arm64 ;;
-esac
-
-tar -xzf "agent-platform-images-<ver>-${IMG_ARCH}.tar.gz"        # → ./agent-platform-images-<ver>-amd64/
-tar -xzf agent-platform-k8s-standalone-<ver>.tar.gz              # → ./k8s-standalone/
-cd k8s-standalone
+tar -xzf agent-platform-dc-standalone-<ver>.tar.gz    # → ./agent-platform-dc-standalone-<ver>/
+cd agent-platform-dc-standalone-<ver>
 cp .env.example .env
-./install.sh --images="../agent-platform-images-<ver>-${IMG_ARCH}/images/images.tar.gz"
+# Edit .env: set EXTERNAL_IP, etc.
+./install.sh
 ```
 
 `install.sh` flags:
 - `--env-file=<path>`         (default: searches `./.env`)
-- `--images=<path>`           (default: `../images/images.tar.gz`)
-- `--skip-image-load`         (skip `docker load`)
+- `--images=<path>`           (default: `./<flavor-root>/../agent-platform-images-*/images/images.tar.gz` if a sibling bundle exists; otherwise pulls from the registry)
+- `--skip-image-load`         (skip the image-acquisition step entirely; the registry pull or `docker load` is also skipped)
 - `--namespace=<name>`        (k8s-* only; default `agent-platform`)
 
 For k8s-ha, `PG_HOST`, `REDIS_HOST`, and `INGRESS_HOST` are **required**
 in your `.env` — install.sh validates this before doing anything.
+
+### Offline install (build your own image bundle)
+
+The canonical image list is [`origin-images-list.txt`](origin-images-list.txt)
+— one `<repo>:<tag>` per line. The list is the single source of truth
+for every image the stack pulls at install time; to upgrade, bump the
+manifest's default image refs and this list together.
+
+**Build a per-arch offline bundle on a host with `quay.io` access:**
+
+```bash
+# Pick the arch matching your target host.
+case "$(uname -m)" in
+  x86_64)  IMG_ARCH=linux/amd64 ;;
+  aarch64|arm64) IMG_ARCH=linux/arm64 ;;
+esac
+
+# Build a self-contained <dist>/agent-platform-images-<ver>-<arch>/ tree
+# (manifest.yaml + images/images.tar.gz + images/SHA256SUMS) and tar it up.
+make package-images-${IMG_ARCH#linux/}      # e.g. make package-images-amd64
+```
+
+Or build by hand if you don't want to use the Makefile:
+
+```bash
+# Pull each image at the target arch and save to a single tarball.
+while read -r img; do
+  [[ -z "$img" || "$img" == \#* ]] && continue
+  docker pull --platform="${IMG_ARCH}" "$img"
+done < origin-images-list.txt
+docker save --platform="${IMG_ARCH}" \
+  -o images.tar $(grep -v '^#' origin-images-list.txt | grep -v '^$')
+gzip images.tar
+sha256sum images.tar.gz > SHA256SUMS
+```
+
+**Install on the offline target:**
+
+```bash
+# Bring the image bundle to the target host (scp, sneakernet, etc.),
+# extract it as a sibling of the flavor tarball, and let install.sh
+# auto-discover it.
+tar -xzf "agent-platform-images-<ver>-${IMG_ARCH_SHORT}.tar.gz"   # → ./agent-platform-images-<ver>-amd64/
+tar -xzf agent-platform-dc-standalone-<ver>.tar.gz                # → ./agent-platform-dc-standalone-<ver>/
+cd agent-platform-dc-standalone-<ver>
+cp .env.example .env
+./install.sh    # auto-loads ../agent-platform-images-<ver>-${IMG_ARCH_SHORT}/images/images.tar.gz
+```
+
+Or point `install.sh` at an explicit path with `--images=<path>` if the
+sibling-discovery glob doesn't match your layout.
 
 ## Quick recipes
 
@@ -155,8 +212,9 @@ cd docker-compose/standalone
 ### Production-ish k8s-ha (from release tarball)
 
 ```bash
-# 1) Extract the per-flavor tarball + images tarball as siblings
-tar -xzf agent-platform-images-<ver>.tar.gz
+# 1) Extract the per-flavor tarball. If your cluster can't reach quay.io,
+#    also extract a per-arch offline image bundle (see "Offline install"
+#    above) as a sibling first.
 tar -xzf agent-platform-k8s-ha-<ver>.tar.gz
 cd agent-platform-k8s-ha-<ver>
 # 2) Write your env (or copy from the bundled .env.example)
