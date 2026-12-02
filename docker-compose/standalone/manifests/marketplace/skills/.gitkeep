@@ -1,0 +1,4 @@
+# Skills 仓库的可写目录 —— console「技能管理」页上传的 skill zip 落在这里，
+# marketplace-api 以 rw 方式挂载它（/var/lib/agent-marketplace/skills）。
+#
+# 目录本身进 git（靠这个 .gitkeep），内容不进。

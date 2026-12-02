@@ -12,6 +12,7 @@ The `dc-standalone` flavor brings up **the whole stack on one host**:
 | Prometheus (litellm scrape, Bearer auth) | `quay.io/vmware-ai/prometheus:v3.5.4` | `9090` | `litellm-prometheus:9090` |
 | **Grafana** (auto-provisioned LiteLLM dashboard) | `quay.io/vmware-ai/grafana:10.4.0` | `3000` | `grafana:3000` |
 | **OTel collector** (requestlog ingest — drops spans onto shared jsonl the backend tails) | `quay.io/vmware-ai/opentelemetry-collector-contrib:0.110.0` | `4317` (gRPC) + `4318` (HTTP) — loopback only | `otel-collector:4317/4318` |
+| **marketplace-api** (agent 包仓库 + 技能仓库) | `quay.io/vmware-ai/agent-marketplace-api:latest` | `${MARKETPLACE_PORT:-8443}` (HTTPS) | `marketplace-api:8443` |
 
 Backend pushes models/keys to litellm via the admin API (`/model/new`,
 `/key/generate`) — so the gateway config stays minimal (master key + DB) and
@@ -25,6 +26,15 @@ The console is nginx + a static SPA. It proxies `/query` (and any other
 backend-relative path) to `BACKEND_BASE_URL`. In this compose network that URL
 is `http://backend:8080` (the service name) — *not* `127.0.0.1`, which inside
 a container resolves to the container itself and would 502.
+
+**marketplace-api** (from `agent-marketplace-packages`) serves the agent
+package catalog, the skill zips, and the per-package `config/schema.json`
+contract. The backend syncs the catalog into `agent_marketplace_templates`
+and proxies skill upload/download + the schema through to the console; agent
+VMs run `agentpkg login --server $MARKETPLACE_API_BASE_URL` against it to
+install their agent packages. Because of that second consumer,
+`MARKETPLACE_API_BASE_URL` must be reachable from the **agent VMs** too — not
+just from the backend container.
 
 ## 1. Quick start
 
@@ -51,7 +61,7 @@ First run:
   `localhost`, or any `127.x.x.x`/`::1` (loopback). Set it to a real server
   IP before running. (in this same dir)
   with random `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`, `POSTGRES_PASSWORD`,
-  `ADMIN_BOOTSTRAP_PASSWORD`.
+  `ADMIN_BOOTSTRAP_PASSWORD`, `MARKETPLACE_API_PASSWORD`.
 - `install.sh` generates `SECRETS_ENCRYPTION_KEY` (32-byte hex) into
   `.secrets_encryption_key` *and* `.env`. **Back this up** — losing the key
   strands every encrypted credential in `platform_secrets`.
@@ -59,13 +69,25 @@ First run:
   use the in-network service names (`postgres:5432`, `redis:6379`), not
   `127.0.0.1` (which inside a container resolves to the container itself and
   would miss the host's services).
+- `install.sh` fills `MARKETPLACE_API_BASE_URL` with
+  `https://${EXTERNAL_IP}:${MARKETPLACE_PORT:-8443}` when it's empty. **This
+  address is also stamped into the agent VMs** (as the `agentpkg login`
+  server), so it must be reachable from the VM network — don't point it at a
+  compose service name. Override it in `.env` if you have a DNS name.
+- `install.sh` populates `manifests/marketplace/dist/` from the agent
+  package source: the independent `agent-platform-marketplace-dist-<v>.tar.gz`
+  bundle if the operator extracted it next to this directory, otherwise the
+  empty-catalog seed shipped in `manifests/marketplace/seed/`. With the seed,
+  the 「智能体市场」page is empty but everything else works.
 
 After it boots:
-- **Console (UI, externally accessible)**: `https://<EXTERNAL_IP>:${CONSOLE_PORT:-443}/`
+- **Console (UI, externally accessible)**: `https://<EXTERNAL_IP}:${CONSOLE_PORT:-443}/`
   — open in any browser that can reach the host
 - Backend GraphQL: `http://localhost:${BACKEND_PORT:-8080}/query` (loopback only)
 - Backend Playground: `http://localhost:${BACKEND_PORT:-8080}/` (loopback only)
 - LiteLLM gateway: `http://localhost:4000` (loopback only)
+- Marketplace (agent packages): `https://<EXTERNAL_IP>:${MARKETPLACE_PORT:-8443}/`
+  (externally accessible — the agent VMs reach it too)
 - Prometheus: `http://<EXTERNAL_IP>:9090/` (externally accessible)
 - admin user: `admin` (password = `$ADMIN_BOOTSTRAP_PASSWORD`, or the binary's
   dev default + a forced first-login change, if blank)
@@ -82,15 +104,17 @@ upgrade paths, see **[dc-standalone-operations.md](../../docs/dc-standalone-oper
 
 ## Network topology
 
-By default, only the **console** and **prometheus** are exposed to the
-host's external network — console is the entry point for browsers,
-prometheus is the entry point for monitoring/dashboards. Every other
-service is bound to `127.0.0.1` (loopback only):
+By default, only the **console**, **prometheus** and **marketplace-api** are
+exposed to the host's external network — console is the entry point for
+browsers, prometheus for monitoring/dashboards, marketplace-api because the
+agent VMs pull their agent packages from it. Every other service is bound to
+`127.0.0.1` (loopback only):
 
 | Service | Bind | Reachable from |
 |---|---|---|
 | console (nginx + SPA + TLS, HTTPS on 443, HTTP→HTTPS redirect on 80) | `${EXTERNAL_IP:-0.0.0.0}:443` + `:80` | host external network + in-network `console` |
 | litellm-prometheus | `${EXTERNAL_IP:-0.0.0.0}:9090` | host external network + in-network `litellm-prometheus` |
+| marketplace-api (HTTPS, self-signed cert) | `${EXTERNAL_IP:-0.0.0.0}:${MARKETPLACE_PORT:-8443}` | host external network + **agent VMs** + in-network `marketplace-api` |
 | backend (Go) | `127.0.0.1:${BACKEND_PORT}` | host loopback + in-network `backend` |
 | litellm | `127.0.0.1:4000` | host loopback + in-network `litellm` |
 | postgres | `127.0.0.1:5433` | host loopback + in-network `postgres` |
@@ -161,6 +185,55 @@ For the full operator guide (architecture, verification steps, tuning
 knobs, troubleshooting), see
 **[dc-standalone-operations.md §6.1](../../docs/dc-standalone-operations.md#61-request-log-ingest-litellm--otel--backend--request_logs)**.
 
+## 2.2. Marketplace (agent packages + skills)
+
+`marketplace-api` serves three things out of a `dist/` directory:
+
+| What | Served from | Consumed by |
+|---|---|---|
+| agent package catalog + tarballs | `dist/index.json`, `dist/*.tar.gz` | backend syncs the catalog into `agent_marketplace_templates`; agent VMs pull the tarballs via `agentpkg install` |
+| skill zips | `dist/skills/` (writable) | console 「技能管理」page uploads/downloads them (through the backend's proxy) |
+| package config contract | `dist/config/<pkg>/schema.json` + `example.*` | console's 「智能体配置」wizard renders the form from it |
+
+Two config knobs decide whether this is wired up:
+
+- `MARKETPLACE_API_BASE_URL` — set on the backend. Empty → the backend logs
+  `marketplace sync: disabled (MARKETPLACE_API_BASE_URL unset)` and the
+  marketplace features are simply off. `install.sh` fills it with
+  `https://${EXTERNAL_IP}:${MARKETPLACE_PORT:-8443}` when empty.
+  **The same value is written into the agent VMs** (guestinfo
+  `agentmgr.agent_marketplace_url`) so the VM's `agentpkg login --server`
+  points at the same place. It must therefore be reachable from the VM
+  network, not just from the backend container.
+- `MARKETPLACE_API_PASSWORD` — generated on first run. It's the Basic Auth
+  password for the marketplace API, and the same value goes into the agent
+  VMs so they can authenticate.
+
+TLS: `marketplace-api` reuses the console's certificate (`SSL_CERT_PATH` /
+`SSL_KEY_PATH`), so the endpoint is self-signed by default. The backend skips
+verification (`MARKETPLACE_API_INSECURE=true`); the VMs' `agentpkg login` uses
+`--skip-cert-verify`. Swap in a CA-signed certificate and set
+`MARKETPLACE_API_INSECURE=false` for production.
+
+### Shipping the agent packages
+
+The agent packages are ~441MB, so they ship as a **separate** bundle:
+
+```bash
+# on the build host
+make package-marketplace-dist        # reads ../agent-marketplace-packages/dist
+# → dist/agent-platform-marketplace-dist-<v>.tar.gz
+
+# on the target host, next to the flavor tarball
+tar -xzf agent-platform-marketplace-dist-<v>.tar.gz
+tar -xzf agent-platform-dc-standalone-<v>.tar.gz
+cd agent-platform-dc-standalone-<v> && ./install.sh up
+```
+
+`install.sh` looks for `../agent-platform-marketplace-dist-*/dist` and uses it
+when present. Without it, the flavor still installs — with an empty catalog
+(the 「智能体市场」page shows nothing).
+
 ## 3. Console dev mode (optional)
 
 To iterate on the console source instead of running the published image, point
@@ -227,6 +300,8 @@ left). To renew a self-signed cert, `rm ./certs/tls.*` and re-run
 
 **Firewall**: make sure host ports **443** and **80** are open for browser /
 monitoring access. Port 443 is the only HTTPS entry; 80 only serves the redirect.
+Also open **${MARKETPLACE_PORT}** (8443) to the agent VM network — the VMs
+pull their agent packages from it.
 
 **Ports 443 / 80 hardcoded**: unlike `BACKEND_PORT` and `CONSOLE_PORT`, these
 are not env vars — they are part of the public HTTPS contract. If 443 is taken
@@ -251,6 +326,10 @@ on your host, edit the two `ports:` lines under the `console:` service in
   binary's own defaults apply. See `.env.example` for the full list, and
   `agent-platform-backend/deploy/start_backend_docker.sh` for the canonical
   description of each variable.
+- **Marketplace env vars** (`MARKETPLACE_API_*`) are forwarded the same way.
+  The backend ignores them entirely when `MARKETPLACE_API_BASE_URL` is empty —
+  the marketplace features are then off, and the console's marketplace /
+  skill-management pages report "not configured".
 - The `start_backend_docker.sh` (backend) and `start_console_docker.sh`
   (console) scripts in their respective repos still exist for setups that
   pull images independently. The compose-managed approach in this directory

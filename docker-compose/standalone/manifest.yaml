@@ -22,4 +22,6 @@ images:
 install:
   backend_port: 8080
   console_port: 80
+  marketplace_port: 8443
   requires_secrets_encryption_key: true
+  requires_marketplace_password: true

@@ -1,9 +1,10 @@
 # agent-platform-deployment
 
 Deployment artifacts for the **agent platform** — control-plane backend (Go),
-litellm data-plane gateway, postgres, redis, prometheus, and a static-frontend
-container. The same components are packaged into **four deployment flavors**
-from a single source tree.
+litellm data-plane gateway, postgres, redis, prometheus, a static-frontend
+container, and the marketplace-api agent/skill package registry. The same
+components are packaged into **four deployment flavors** from a single source
+tree.
 
 ## Four deployment flavors
 
@@ -106,11 +107,20 @@ make package-all               # build all 4 per-flavor tarballs
 make package-images-amd64      # build linux/amd64 offline image bundle (from origin-images-list.txt)
 make package-images-arm64      # build linux/arm64 offline image bundle (from origin-images-list.txt)
 make package-images            # build BOTH per-arch offline image bundles
+# Optional — build the marketplace agent-package bundle (~441MB)
+make package-marketplace-dist  # build agent packages + skill zips (from agent-marketplace-packages/dist)
 make clean                     # rm -rf dist/ and /tmp/render
 ```
 
 Each per-flavor tarball is **fully self-contained**: extract → `cp .env.example .env`
 → edit → `./install.sh`.
+
+> 📦 **Marketplace agent packages ship separately.** The agent tarballs +
+> skill zips are ~441MB, so they're a standalone bundle
+> (`agent-platform-marketplace-dist-<v>.tar.gz`) rather than part of the
+> flavor tarball. Extract it as a sibling of the flavor tarball and
+> `install.sh` picks it up; without it the stack still installs, just with an
+> empty agent catalog. Currently only `dc-standalone` consumes it.
 
 > 📦 **This release does NOT ship an offline image bundle.** The default
 > install path pulls images directly from `quay.io/vmware-ai/<image>` at

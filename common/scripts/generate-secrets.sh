@@ -41,6 +41,7 @@ sed -i.bak \
   -e "s|^LITELLM_SALT_KEY=.*|LITELLM_SALT_KEY=$(rand_hex 24)|" \
   -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(rand_hex 24)|" \
   -e "s|^ADMIN_BOOTSTRAP_PASSWORD=.*|ADMIN_BOOTSTRAP_PASSWORD=$(rand_hex 16)|" \
+  -e "s|^MARKETPLACE_API_PASSWORD=.*|MARKETPLACE_API_PASSWORD=$(rand_hex 24)|" \
   "${OUT}"
 rm -f "${OUT}.bak"
 

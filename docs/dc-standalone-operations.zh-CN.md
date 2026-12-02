@@ -162,21 +162,23 @@ docker compose -p agent-platform restart backend
 
 ## 4. 健康检查
 
-`verify.sh` 会跑 7 个命名容器 + 5 个 HTTP 探针 + 1 个 prometheus 抓取状态
+`verify.sh` 会跑 9 个命名容器 + 6 个 HTTP 探针 + 1 个 prometheus 抓取状态
 断言。每个都应当静默成功（exit 0、无输出）。下面的命令是 `verify.sh`
 跑过的同一组检查。
 
 ```bash
 # 容器层面（不走网络）
-docker compose -p agent-platform ps   # 7 个都应 running / healthy：
+docker compose -p agent-platform ps   # 9 个都应 running / healthy：
                                        # litellm, postgres, redis,
                                        # litellm-prometheus,
                                        # agent-platform-backend,
-                                       # agent-platform-console, grafana
+                                       # agent-platform-console, grafana,
+                                       # otel-collector, marketplace-api
 
 # HTTP 探针
 curl -fsS http://localhost:4000/health/liveliness                    # litellm
-# prom + console + grafana 绑在 EXTERNAL_IP 侧 —— 用这个 IP，别用回环：
+# prom + console + grafana + marketplace 绑在 EXTERNAL_IP 侧 —— 用这个 IP，
+# 别用回环：
 PROM_HOST="${EXTERNAL_IP:-127.0.0.1}"
 curl -fsS "http://${PROM_HOST}:9090/-/ready"                          # prometheus
 # prom 必须真正在抓 litellm（Bearer 凭据来自渲染的 prometheus.yml）。
@@ -190,6 +192,9 @@ curl -fsS "https://${PROM_HOST}:${CONSOLE_PORT:-443}/"                # console 
 docker exec grafana wget -qO- --timeout=3 \
   "http://console:${CONSOLE_PORT:-443}/"
 curl -fsS "http://${PROM_HOST}:3000/api/health"                       # grafana
+# marketplace-api —— /api/v1/health 是唯一免认证的端点。自签证书
+# （复用 console 那套）→ 加 -k。
+curl -fsSk "https://${PROM_HOST}:${MARKETPLACE_PORT:-8443}/api/v1/health"
 
 # 端到端 GraphQL（浏览器 → console → 后端）—— CONSOLE_PORT 通了再做：
 curl -fsS -X POST "http://localhost:${BACKEND_PORT:-8080}/query" \
@@ -200,6 +205,42 @@ curl -fsS -X POST "http://localhost:${BACKEND_PORT:-8080}/query" \
 # 一键 smoke test（install.sh 也会跑）
 ./verify.sh
 ```
+
+### 4.1. Marketplace 健康检查
+
+这里有两处独立的问题，表现不一样：
+
+```bash
+# 1) 服务本身起来了吗？
+curl -fsSk "https://${EXTERNAL_IP}:${MARKETPLACE_PORT:-8443}/api/v1/health"
+# 401 → 服务是起来的，但打到了需要认证的端点（health 是免认证的，
+#       这里出 401 说明路径写错了）。
+
+# 2) 后端跟它连上了吗？后端启动时会打一行日志：
+docker compose -p agent-platform logs backend | grep -i marketplace
+```
+- `marketplace sync: enabled endpoint=... interval=5m0s dataDir=...` → 已接上。
+- `marketplace sync: disabled (MARKETPLACE_API_BASE_URL unset)` → 后端没有上游，
+  marketplace 相关功能整体关闭。查 `.env` 里的 `MARKETPLACE_API_BASE_URL`。
+- `marketplace sync: disabled — invalid config: ...` → URL 格式不对。
+
+再确认目录确实同步进了数据库（只有解压了
+`agent-platform-marketplace-dist-<v>` 完整包时才非空，见下文）：
+
+```bash
+docker compose -p agent-platform exec postgres \
+  psql -U agentplatform_user -d agentplatform -c \
+  'select name, runtime_type, count(*) from agent_marketplace_templates group by 1,2;'
+```
+
+如果这里为空、而上面日志说 "enabled"，说明上游目录本身是空的 —— 用的是空种子
+而不是真包。见
+[flavor README 的 marketplace 一节](../docker-compose/standalone/README.md#22-marketplace-agent-packages--skills)。
+
+如果 `marketplace-api` 容器在反复重启，通常是 `dist/` 缺失或不完整：进程在
+读不到 `dist/index.json`、或 index 引用的某个 tarball 缺失 / sha256 不匹配时
+会直接 exit(1)。看 `docker compose logs marketplace-api` 里的
+`load index.json` / `validate dist/` 报错。
 
 ---
 
@@ -321,7 +362,18 @@ docker compose -p agent-platform up -d
 │   └── litellm-config.yaml
 ├── manifests/
 │   ├── docker-compose.yml
-│   └── init-db.sh
+│   ├── init-db.sh
+│   └── marketplace/                      # marketplace-api（agent 包 + 技能）
+│       ├── config.yaml                   # marketplace-api 配置（只读挂载）
+│       ├── seed/                         # 空 catalog 兜底
+│       │   └── index.json                #   agents: [] —— 服务靠它正常起来
+│       ├── dist/                         # agent 包源（容器内只读）
+│       │   ├── index.json                #   install.sh 从完整包或种子落位
+│       │   └── *.tar.gz + *.sha256       #   agent 包（只有装了完整包才有）
+│       ├── skills/                       # 技能 zip 存储（容器内可写）
+│       │   └── .gitkeep                  #   console「技能管理」上传的落点
+│       └── backend-data/                 # 后端的 logo 缓存（bind-mount）
+│           └── logos/                    #   每个模板的 logo，挂在 /static/marketplace-logos/
 └── scripts/…
 
 # Docker 状态（不在 <install-root> 里）：

@@ -252,6 +252,10 @@ ensure_secret() {
     LITELLM_SALT_KEY)         val="$(openssl rand -hex 24)" ;;
     POSTGRES_PASSWORD)        val="$(openssl rand -hex 24)" ;;
     SECRETS_ENCRYPTION_KEY)   val="$(openssl rand -hex 32)" ;;
+    # marketplace-api's Basic Auth password. Not a user password (no complexity
+    # policy upstream) but it IS the credential the agent VMs log in with, so
+    # keep it high-entropy.
+    MARKETPLACE_API_PASSWORD) val="$(openssl rand -hex 24)" ;;
     *)                        val="$(openssl rand -hex 32)" ;;
   esac
   set_env_var "$key" "$val" "${ENV_FILE}"
@@ -267,6 +271,7 @@ ensure_secret LITELLM_MASTER_KEY
 ensure_secret LITELLM_SALT_KEY
 ensure_secret POSTGRES_PASSWORD
 ensure_secret SECRETS_ENCRYPTION_KEY
+ensure_secret MARKETPLACE_API_PASSWORD
 
 # docker-compose's `${VAR:-default}` only falls back to default when VAR is
 # UNSET. If .env is missing the key (or has it as empty), compose warns
@@ -391,6 +396,33 @@ ensure_allowed_origins() {
 }
 ensure_allowed_origins
 
+# ---------- MARKETPLACE_API_BASE_URL auto-fill ----------
+# This address is used for TWO things:
+#   1. the backend container syncs the agent catalog / skill index / package
+#      config schemas from it, and proxies skill upload+download through it;
+#   2. the backend stamps it verbatim into the agent VM's guestinfo
+#      (agentmgr.agent_marketplace_url), which the OVA's firstboot script
+#      passes to `agentpkg login --server $URL` — so the VM installs its agent
+#      packages from here too.
+# Because of (2) it must be an address the agent VMs can reach, NOT a compose
+# service name. Default: https://${EXTERNAL_IP}:${MARKETPLACE_PORT}. Operators
+# with a DNS name / CA-signed cert should set it explicitly in .env.
+ensure_marketplace_base_url() {
+  local current
+  current="$(awk -F= '$1=="MARKETPLACE_API_BASE_URL" {sub(/^[^=]*=/, ""); print; exit}' "${ENV_FILE}" 2>/dev/null)"
+  if [[ -z "${current// }" ]]; then
+    local url="https://${EXTERNAL_IP}:${MARKETPLACE_PORT:-8443}"
+    echo ">>> MARKETPLACE_API_BASE_URL empty — setting to ${url}"
+    echo "    (must be reachable from the agent VMs too — they run 'agentpkg login --server ${url}')"
+    set_env_var "MARKETPLACE_API_BASE_URL" "${url}" "${ENV_FILE}"
+  else
+    echo ">>> MARKETPLACE_API_BASE_URL already set to ${current} — keeping"
+  fi
+  # Re-source so the auto-filled value is in our shell scope.
+  set -a; . "${ENV_FILE}"; set +a
+}
+ensure_marketplace_base_url
+
 # ---------- preflight ----------
 echo ">>> preflight"
 bash "${HELPERS_DIR}/preflight.sh" --flavor="${FLAVOR}"
@@ -435,6 +467,60 @@ if [[ ${SKIP_IMAGE_LOAD} -eq 0 ]]; then
       -p "${PROJECT_NAME}" pull
   fi
 fi
+
+# ---------- marketplace dist/ 落位 ----------
+# marketplace-api 启动时必须能读到 dist/index.json，否则进程直接 exit 1
+# (LoadIndex 失败即退出)；index.json 引用的每个 tarball 也必须在 dist/ 里
+# 且 sha256 匹配，否则同样启动失败。两种来源：
+#
+#   1) 完整 dist 包 —— 运维把 agent-platform-marketplace-dist-<v>.tar.gz
+#      解到 flavor 根目录的旁边（和离线镜像包一样的用法），里面是
+#      agent-marketplace-packages 仓库产出的 dist/。
+#   2) 空种子 —— 发布包内 manifests/marketplace/seed/，catalog 为空但
+#      服务能起来（"智能体市场"页会是空的）。
+#
+# 两条路径的落点都是 manifests/marketplace/dist —— compose 的 bind-mount
+# 源（相对 compose 文件解析，所以必须是 manifests/ 下面）。
+MARKETPLACE_DIR="${SCRIPT_DIR}/manifests/marketplace"
+MARKETPLACE_DIST="${MARKETPLACE_DIR}/dist"
+MARKETPLACE_SEEDS="${MARKETPLACE_DIR}/seed"
+
+# Probe for the independent dist bundle next to the flavor dir. Same
+# sibling-lookup convention as the offline image bundle above.
+shopt -s nullglob
+MARKETPLACE_DIST_PKG=""
+for candidate in "${SCRIPT_DIR}"/../agent-platform-marketplace-dist-*/dist; do
+  MARKETPLACE_DIST_PKG="${candidate}"
+  break
+done
+shopt -u nullglob
+
+rm -rf "${MARKETPLACE_DIST}"
+mkdir -p "${MARKETPLACE_DIST}/skills"
+if [[ -n "${MARKETPLACE_DIST_PKG}" && -f "${MARKETPLACE_DIST_PKG}/index.json" ]]; then
+  echo ">>> using marketplace dist bundle: ${MARKETPLACE_DIST_PKG}"
+  cp -R "${MARKETPLACE_DIST_PKG}/." "${MARKETPLACE_DIST}/"
+  # The skills dir is the upload target (console「技能管理」页 writes into it)
+  # and the bundle ships it read-only — make it writable for the container.
+  chmod -R u+w "${MARKETPLACE_DIST}/skills" 2>/dev/null || true
+  # The tarballs ship 0600 (built by the packaging side). The marketplace-api
+  # container reads them through a read-only bind-mount, so they only need to
+  # be *readable* — 0644 keeps the container working regardless of which uid
+  # it runs as, and they're not secrets (the sha256 sidecar is the integrity
+  # check).
+  find "${MARKETPLACE_DIST}" -type f ! -path '*/skills/*' -exec chmod 644 {} + 2>/dev/null || true
+else
+  echo ">>> no marketplace dist bundle found — seeding an empty catalog"
+  echo "    (the '智能体市场' page will be empty; extract"
+  echo "     agent-platform-marketplace-dist-<v>.tar.gz next to this directory"
+  echo "     and re-run ./install.sh up to get the agent packages)"
+  cp -R "${MARKETPLACE_SEEDS}/." "${MARKETPLACE_DIST}/"
+fi
+chmod 644 "${MARKETPLACE_DIST}/index.json" 2>/dev/null || true
+
+# backend 的 logo 缓存目录 —— 容器内 root 写、宿主可读。
+mkdir -p "${MARKETPLACE_DIR}/backend-data/logos"
+chmod 755 "${MARKETPLACE_DIR}/backend-data" "${MARKETPLACE_DIR}/backend-data/logos" 2>/dev/null || true
 
 # ---------- render prometheus.yml from template ----------
 # Render ${SCRIPT_DIR}/manifests/prometheus.yml.tmpl → ${SCRIPT_DIR}/manifests/prometheus.yml
@@ -578,6 +664,12 @@ cat <<EOF
 
    LiteLLM (data plane — loopback only):      http://localhost:4000
      master key:              $(awk -F= '$1=="LITELLM_MASTER_KEY"{print $2; exit}' .env)
+
+   Marketplace (agent packages — externally exposed):  https://${BANNER_IP}:${MARKETPLACE_PORT:-8443}/
+     base URL:        ${MARKETPLACE_API_BASE_URL}
+     password:        $(awk -F= '$1=="MARKETPLACE_API_PASSWORD"{print $2; exit}' .env)
+     (the backend syncs the agent catalog here; agent VMs run
+      'agentpkg login --server ${MARKETPLACE_API_BASE_URL}' to install agents)
 
    Prometheus (externally exposed):            http://${BANNER_IP}:9090/
      (bind IP follows BIND_IP; scrape :9090/metrics)

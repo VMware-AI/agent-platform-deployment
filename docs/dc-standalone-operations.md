@@ -175,21 +175,23 @@ docker compose -p agent-platform restart backend
 
 ## 4. Health checks
 
-`verify.sh` exercises the 7 named containers plus 5 HTTP probes plus a
+`verify.sh` exercises the 9 named containers plus 6 HTTP probes plus a
 prometheus scrape-state assertion. Every check should pass silently (exit 0,
 no output). The recipes below are the same probes `verify.sh` runs.
 
 ```bash
 # Container-level (no network)
-docker compose -p agent-platform ps   # 7 should be "running" / "healthy":
+docker compose -p agent-platform ps   # 9 should be "running" / "healthy":
                                        # litellm, postgres, redis,
                                        # litellm-prometheus,
                                        # agent-platform-backend,
-                                       # agent-platform-console, grafana
+                                       # agent-platform-console, grafana,
+                                       # otel-collector, marketplace-api
 
 # HTTP probes
 curl -fsS http://localhost:4000/health/liveliness                    # litellm
-# Prom + console + grafana bind EXTERNAL_IP-side. Use that IP, not loopback:
+# Prom + console + grafana + marketplace bind EXTERNAL_IP-side. Use that IP,
+# not loopback:
 PROM_HOST="${EXTERNAL_IP:-127.0.0.1}"
 curl -fsS "http://${PROM_HOST}:9090/-/ready"                          # prometheus
 # Prom must actually be scraping litellm (Bearer auth in rendered
@@ -203,6 +205,9 @@ curl -fsS "https://${PROM_HOST}:${CONSOLE_PORT:-443}/"                # console 
 docker exec grafana wget -qO- --timeout=3 \
   "http://console:${CONSOLE_PORT:-443}/"
 curl -fsS "http://${PROM_HOST}:3000/api/health"                       # grafana
+# marketplace-api — /api/v1/health is the only anonymous endpoint. Self-signed
+# cert (it reuses the console's) → -k.
+curl -fsSk "https://${PROM_HOST}:${MARKETPLACE_PORT:-8443}/api/v1/health"
 
 # End-to-end GraphQL (browser → console → backend) — only after CONSOLE_PORT works
 curl -fsS -X POST "http://localhost:${BACKEND_PORT:-8080}/query" \
@@ -213,6 +218,44 @@ curl -fsS -X POST "http://localhost:${BACKEND_PORT:-8080}/query" \
 # One-shot smoke test (mirrors what install.sh runs)
 ./verify.sh
 ```
+
+### 4.1. Marketplace health
+
+Two independent things can break here, and they look different:
+
+```bash
+# 1) Is the service itself up?
+curl -fsSk "https://${EXTERNAL_IP}:${MARKETPLACE_PORT:-8443}/api/v1/health"
+# 401 → the service is up but you hit an authenticated endpoint (health is
+#       anonymous, so a 401 here means you used the wrong path).
+
+# 2) Is the BACKEND talking to it? The backend logs one line at startup:
+docker compose -p agent-platform logs backend | grep -i marketplace
+```
+- `marketplace sync: enabled endpoint=... interval=5m0s dataDir=...` → wired up.
+- `marketplace sync: disabled (MARKETPLACE_API_BASE_URL unset)` → the backend
+  has no upstream; the marketplace features are off. Check `MARKETPLACE_API_BASE_URL`
+  in `.env`.
+- `marketplace sync: disabled — invalid config: ...` → the URL is malformed.
+
+Then confirm the catalog actually landed in the DB (only non-empty when the
+`agent-platform-marketplace-dist-<v>` bundle was extracted — see below):
+
+```bash
+docker compose -p agent-platform exec postgres \
+  psql -U agentplatform_user -d agentplatform -c \
+  'select name, runtime_type, count(*) from agent_marketplace_templates group by 1,2;'
+```
+
+If this is empty and the sync line says "enabled", the upstream catalog is
+empty — the seed was used instead of the real bundle. See
+[the marketplace section in the flavor README](../docker-compose/standalone/README.md#22-marketplace-agent-packages--skills).
+
+If the `marketplace-api` container is restarting in a loop, the usual cause is
+a missing or incomplete `dist/`: the process exits(1) when `dist/index.json`
+can't be read, or when a tarball the index references is missing / its sha256
+sidecar doesn't match. Check `docker compose logs marketplace-api` for the
+`load index.json` / `validate dist/` error.
 
 ---
 
@@ -441,6 +484,17 @@ docker compose -p agent-platform up -d
 │   │   ├── env                           # generated on first run; gitignored
 │   │   ├── config.yaml                   # rendered; gitignored; mode 644
 │   │   └── README.md
+│   ├── marketplace/                      # marketplace-api (agent packages + skills)
+│   │   ├── config.yaml                   # marketplace-api config (bind-mounted ro)
+│   │   ├── seed/                         # empty-catalog fallback
+│   │   │   └── index.json                #   agents: [] — the service boots with it
+│   │   ├── dist/                         # agent package source (ro in the container)
+│   │   │   ├── index.json                #   populated by install.sh from the dist bundle or the seed
+│   │   │   └── *.tar.gz + *.sha256       #   agent packages (only with the dist bundle)
+│   │   ├── skills/                       # skill zip storage (rw in the container)
+│   │   │   └── .gitkeep                  #   console「技能管理」uploads land here
+│   │   └── backend-data/                 # backend's logo cache (bind-mounted)
+│   │       └── logos/                    #   per-template logos, served at /static/marketplace-logos/
 │   └── shared-spans/                     # runtime jsonl (otel-collector writes, backend reads)
 │       └── .gitkeep                      # dir lives in git; jsonl contents gitignored
 └── scripts/…

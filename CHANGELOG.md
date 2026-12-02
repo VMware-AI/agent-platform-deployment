@@ -5,6 +5,57 @@ All notable changes to this deployment repository will be documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **marketplace-api service in `dc-standalone`** — the
+  `agent-marketplace-packages` registry joins the compose stack as a new
+  service. It serves the agent package catalog, the skill zips, and the
+  per-package `config/schema.json` contract; the backend syncs the catalog
+  into `agent_marketplace_templates` and proxies skill upload/download +
+  the schema through to the console.
+  - New env knobs on the backend: `MARKETPLACE_API_BASE_URL`,
+    `MARKETPLACE_API_USERNAME`, `MARKETPLACE_API_PASSWORD`,
+    `MARKETPLACE_API_INSECURE`, `MARKETPLACE_SYNC_INTERVAL_SECONDS`,
+    `MARKETPLACE_DATA_DIR`.
+  - `MARKETPLACE_API_BASE_URL` is used for **two** consumers — the backend's
+    own sync/proxy calls, and the value stamped into the agent VMs' guestinfo
+    (the OVA's firstboot script runs `agentpkg login --server $URL` against
+    it). It therefore has to be reachable from the agent VMs, not just from
+    the backend container. `install.sh` defaults it to
+    `https://${EXTERNAL_IP}:${MARKETPLACE_PORT:-8443}`.
+  - `MARKETPLACE_API_PASSWORD` is generated on first install (48-char hex)
+    and is the same credential the agent VMs authenticate with.
+  - The backend's logo cache (`MARKETPLACE_DATA_DIR`) is bind-mounted to the
+    host so the per-template logos survive a container recreation.
+  - `marketplace-api` terminates TLS with the console's certificate
+    (`SSL_CERT_PATH` / `SSL_KEY_PATH`), so the endpoint is self-signed by
+    default — the backend skips verification
+    (`MARKETPLACE_API_INSECURE=true`), the VMs use `--skip-cert-verify`.
+  - New host port `${MARKETPLACE_PORT:-8443}`, bound to `BIND_IP` — it has to
+    be open to the agent VM network, not just the management network.
+
+### Added (packaging)
+- **`make package-marketplace-dist`** — builds
+  `agent-platform-marketplace-dist-<v>.tar.gz` (~441MB) from the
+  `agent-marketplace-packages` repo's `dist/`. The agent packages ship as a
+  separate bundle because `marketplace-api` refuses to start on an incomplete
+  `dist/` — it needs `dist/index.json` plus every tarball the index
+  references, with matching sha256 sidecars. `install.sh` picks the bundle up
+  when the operator extracts it as a sibling of the flavor tarball; without it
+  the flavor still installs, just with an empty agent catalog (the
+  `manifests/marketplace/seed/` fallback). Not part of `package-all` — only
+  `dc-standalone` consumes it today.
+
+### Fixed
+- **`.env.example` was gitignored and had never been committed** — the
+  `!.env.example` negation sat *before* the `docker-compose/**/.env.*` /
+  `k8s/**/.env.*` patterns, and later gitignore patterns win, so every
+  flavor's env template was silently un-tracked. Since the Makefile's
+  `package-*` targets `cp` those files, a fresh clone could not build a
+  release tarball at all. The negation now sits last, and the four flavors'
+  `.env.example` files are tracked again.
+
 ## [0.0.1] - 2026-08-05
 
 ### Changed

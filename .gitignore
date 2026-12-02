@@ -2,18 +2,24 @@
 # Anything matching these should stay on the operator's machine.
 .env
 .env.*
-!.env.example
 # `.env.example` is the install.sh source-of-truth template (rendered into
 # `.env` at install time). Operators may edit and re-commit it — there are
 # no secrets in it, only documented defaults and EXTERNAL_IP.
+#
+# NOTE: the negation MUST come after the `.env*` patterns below — later
+# patterns win in gitignore, so a `!.env.example` placed before them is
+# useless (`.env.*` matches `.env.example` too). An earlier version of this
+# file had the negation first AND listed `docker-compose/**/.env.example` +
+# `k8s/**/.env.example` explicitly, which silently un-tracked every flavor's
+# env template (the Makefile's `package-*` targets `cp` them → a fresh clone
+# could not build a release tarball). Keep the negation last.
 common/.env
 common/.env.*
 docker-compose/**/.env
 docker-compose/**/.env.*
-docker-compose/**/.env.example
 k8s/**/.env
 k8s/**/.env.*
-k8s/**/.env.example
+!.env.example
 # Symmetric key used to encrypt Postgres column-level secrets at rest.
 # install.sh writes this next to .env on first run; rotating it invalidates
 # every encrypted row, so operators keep it local.
@@ -46,6 +52,19 @@ docker-compose/**/shared-spans/*
 # paths default to ./certs/tls.{crt,key} inside the flavor directory.
 docker-compose/**/certs/
 docker-compose/**/certs/**
+
+# --- marketplace runtime state ---
+# The marketplace flavor's `manifests/marketplace/` holds two kinds of content:
+# release-package files (config.yaml, seed/, skills/.gitkeep — committed) and
+# runtime state written by install.sh / the running stack (never committed):
+#   - dist/      → the agent package source, populated from the dist bundle
+#                  or the empty seed (already covered by the `dist/` rule)
+#   - skills/    → skill zips uploaded through the console's skill-management
+#                  page
+#   - backend-data/ → the backend's per-template logo cache
+docker-compose/**/marketplace/skills/*
+!docker-compose/**/marketplace/skills/.gitkeep
+docker-compose/**/marketplace/backend-data/
 
 # --- build artifacts ---
 dist/

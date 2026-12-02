@@ -19,7 +19,18 @@ check_container_up() {
 }
 
 check_http() {
-  local url="$1" label="$2"
+  local url="$1" label="$2" insecure="${3:-}"
+  # insecure=1 → skip TLS verification (self-signed cert, e.g. the
+  # marketplace-api endpoint which reuses the console's self-signed cert).
+  if [[ "${insecure}" == "1" ]]; then
+    if curl -fsSk --max-time 5 "${url}" >/dev/null 2>&1; then
+      echo "  ✓ ${label} (${url})"
+    else
+      echo "  ✗ ${label} (${url})"
+      fail=1
+    fi
+    return
+  fi
   if curl -fsS --max-time 5 "${url}" >/dev/null 2>&1; then
     echo "  ✓ ${label} (${url})"
   else
@@ -30,7 +41,8 @@ check_http() {
 
 echo "verify: dc-standalone"
 for c in litellm postgres redis litellm-prometheus \
-         agent-platform-backend agent-platform-console grafana otel-collector; do
+         agent-platform-backend agent-platform-console grafana otel-collector \
+         marketplace-api; do
   check_container_up "$c"
 done
 
@@ -55,6 +67,13 @@ else
 fi
 
 check_http "http://localhost:4000/health/liveliness" "litellm liveliness"
+
+# marketplace-api — /api/v1/health is the only anonymous endpoint (the router
+# mounts it outside the Basic Auth group). It serves HTTPS with the console's
+# self-signed cert → skip TLS verification. Bound to BIND_IP (not loopback),
+# so probe the EXTERNAL_IP side like prometheus/console do.
+MK_HOST="${EXTERNAL_IP:-127.0.0.1}"
+check_http "https://${MK_HOST}:${MARKETPLACE_PORT:-8443}/api/v1/health" "marketplace-api health" 1
 # Prom + console + grafana are bound to EXTERNAL_IP (not loopback) when
 # set in .env, so verify against that IP rather than localhost.
 PROM_HOST="${EXTERNAL_IP:-127.0.0.1}"
