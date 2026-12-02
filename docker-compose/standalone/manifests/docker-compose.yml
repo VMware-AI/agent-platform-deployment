@@ -107,7 +107,12 @@ services:
       - pg_data:/var/lib/postgresql/data
       - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentplatform_user} -d ${POSTGRES_DB:-agentplatform}"]
+      # Probe over TCP, not the unix socket: while the entrypoint initialises
+      # a fresh volume it runs a temporary server with `listen_addresses=''`
+      # (socket only), so a socket-based probe would report "healthy" before
+      # the database actually exists. TCP only opens once the final server is
+      # up — which is what `depends_on: service_healthy` is meant to mean.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-agentplatform_user} -d ${POSTGRES_DB:-agentplatform}"]
       interval: 3s
       timeout: 3s
       retries: 20

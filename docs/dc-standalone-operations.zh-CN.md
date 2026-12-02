@@ -73,8 +73,8 @@ $EDITOR .env
 10. `docker compose -f manifests/docker-compose.yml --env-file .env
     -p agent-platform up -d`。compose 里所有 bind-mount 路径都是相对
     它自己目录的 `./...`，无需在 `.env` 里塞任何 layout 相关的变量。
-11. `./verify.sh` —— smoke test，**7 个容器** + **5 个 HTTP 探针** +
-    prometheus 抓取状态（包含 grafana、litellm、self）。
+11. `./verify.sh` —— smoke test，**9 个容器** + **8 个 HTTP 探针** +
+    prometheus 抓取状态（包含 grafana、litellm、self）+ 数据库认证探针。
 
 **预计耗时**：60–120 秒（取决于 docker 缓存冷热，包含首次 postgres
 初始化和后端迁移）。
@@ -162,9 +162,9 @@ docker compose -p agent-platform restart backend
 
 ## 4. 健康检查
 
-`verify.sh` 会跑 9 个命名容器 + 6 个 HTTP 探针 + 1 个 prometheus 抓取状态
-断言。每个都应当静默成功（exit 0、无输出）。下面的命令是 `verify.sh`
-跑过的同一组检查。
+`verify.sh` 会跑 9 个命名容器 + 8 个 HTTP 探针 + 1 个 prometheus 抓取状态
+断言 + 1 个数据库认证探针。每个都应当静默成功（exit 0、无输出）。下面的命令
+是 `verify.sh` 跑过的同一组检查。
 
 ```bash
 # 容器层面（不走网络）
@@ -186,6 +186,17 @@ curl -fsS "http://${PROM_HOST}:9090/-/ready"                          # promethe
 curl -fsS "http://${PROM_HOST}:9090/api/v1/targets?state=active" \
   | grep '"health":"up"'
 curl -fsS "http://localhost:${BACKEND_PORT:-8080}/healthz"             # backend
+# readiness —— 真查数据库和 redis（/healthz 只看进程存活：连不上依赖也照样
+# 返 200）
+curl -fsS "http://localhost:${BACKEND_PORT:-8080}/healthz/ready"
+# postgres 认证 —— 连容器自己的地址，**不要**用 127.0.0.1：pg_hba 对回环是
+# `trust`，只有走网络路径才会真正校验密码。密码在容器内部展开，不进宿主的
+# 进程列表。
+PG_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' postgres \
+  | awk '{print $1}')"
+docker exec postgres sh -c \
+  'PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$1" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select 1"' \
+  sh "${PG_IP}"
 curl -fsS "https://${PROM_HOST}:${CONSOLE_PORT:-443}/"                # console SPA
 # 容器内 reach 一次（捕获 Mac/OrbStack 上宿主机 EXTERNAL_IP 偶发不能
 # 到达、但容器其实正常的场景）：
@@ -250,11 +261,46 @@ docker compose -p agent-platform exec backend env | grep MARKETPLACE_API_USERNAM
 **改了 `POSTGRES_PASSWORD` 之后连不上库？** postgres 只在**数据目录首次
 初始化**时读取 `POSTGRES_PASSWORD`，之后改 `.env` 里的值不会生效 —— 卷里
 存的还是旧密码，报错是 `P1000: Authentication failed`（或 litellm 起不来，
-因为它 `depends_on: litellm: service_healthy`）。要换密码得同时重建卷：
+因为它 `depends_on: litellm: service_healthy`）。
+
+**现在不用再重建卷了。** `install.sh` 把 `.env` 当成唯一事实来源，每次
+安装都会把**活着的数据库**对齐到 `.env`（改密码、改用户名、改库名都
+行），数据一行都不会丢：
 
 ```bash
-docker compose -p agent-platform down -v && ./install.sh up
+# 改 .env 里的 POSTGRES_PASSWORD，然后
+./install.sh up
+# >>> postgres: password for role 'agentplatform_user' aligned with .env
 ```
+
+原理：postgres 的 `pg_hba.conf` 里 `local` 和 `127.0.0.1` 都是 `trust`，
+所以从容器内部走回环地址连库**不需要密码** —— 直接 `ALTER ROLE` 把密码
+改成 `.env` 里的值即可。`install.sh` 用 TCP（`-h 127.0.0.1`）而不是 unix
+socket 连，就是为了区分「初始化阶段的临时 server（只听 socket）」和
+「真正起来的服务」。
+
+改密码名（`POSTGRES_USER`）时，旧角色会保留，新角色由 `install.sh` 创建
+（`SUPERUSER`）。
+
+**`verify.sh` 会盯住这个漂移**：它用 `.env` 里的密码走**网络路径**（scram
+那条规则，不是回环的 `trust`）真连一次库 ——
+
+```
+✓ postgres accepts the .env password over the network path
+✗ postgres REJECTS the .env password (POSTGRES_PASSWORD does not match the volume)
+```
+
+第二种情况说明数据库的密码和 `.env` 对不上，跑一次 `./install.sh up` 即可
+（或者手工执行下面这条，注意别用 `down -v`）：
+
+```bash
+docker compose -p agent-platform exec -T postgres \
+  psql -h 127.0.0.1 -U agentplatform_user -d postgres \
+  -c "ALTER USER agentplatform_user WITH PASSWORD '新密码'"
+```
+
+**`down -v` 会删掉整个数据卷**（所有业务数据），它不是换密码的手段，只在
+确实要清库重来时才用。
 
 再确认目录确实同步进了数据库（只有解压了
 `agent-platform-marketplace-dist-<v>` 完整包时才非空，见下文）：
@@ -287,7 +333,7 @@ docker compose -p agent-platform exec postgres \
 | `ADMIN_BOOTSTRAP_PASSWORD` | 管理员登录 | `docker compose restart backend` |
 | `LITELLM_RECONCILE_*`、`POOL_SYNC_*`、`DB_MAX_*`、`SECRETS_AUDIT_ENABLED`、`SECRETS_ROTATION_INTERVAL_SECONDS` | 后端运行时调优 | `docker compose restart backend` |
 | `LITELLM_MASTER_KEY`、`LITELLM_SALT_KEY` | litellm admin API | `docker compose restart litellm`（并重跑引用过旧 key 的缓存配置） |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | 数据库身份 | **不支持热更新** —— 需要重新安装 |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | 数据库身份 | **不支持热更新** —— 重跑 `./install.sh up`，会把活着的库对齐到 `.env`（不丢数据） |
 | `IMAGE_REGISTRY` | 把全栈镜像切换到私有仓库 | `docker compose pull && docker compose up -d` |
 | `LITELLM_IMAGE` / `BACKEND_IMAGE` / `CONSOLE_IMAGE` / `POSTGRES_IMAGE` / `REDIS_IMAGE` / `PROMETHEUS_IMAGE` / `GRAFANA_IMAGE` | 各服务的镜像 tag | `docker compose pull && docker compose up -d` |
 

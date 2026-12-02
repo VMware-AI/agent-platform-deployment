@@ -83,8 +83,9 @@ $EDITOR .env
 10. `docker compose -f manifests/docker-compose.yml --env-file .env
     -p agent-platform up -d`. Compose uses only `./...` bind-mount paths
     relative to its own dir; no per-flavor env vars to wire up.
-11. `./verify.sh` — smoke test the **7 containers** + **5 HTTP probes** +
-    prometheus target-state check (incl. grafana + litellm + self).
+11. `./verify.sh` — smoke test the **9 containers** + **8 HTTP probes** +
+    prometheus target-state check (incl. grafana + litellm + self) +
+    a database-authentication probe.
 
 **Expected duration**: 60–120s on a warm docker cache (image pull + first-time
 postgres init + backend migrations).
@@ -175,9 +176,10 @@ docker compose -p agent-platform restart backend
 
 ## 4. Health checks
 
-`verify.sh` exercises the 9 named containers plus 6 HTTP probes plus a
-prometheus scrape-state assertion. Every check should pass silently (exit 0,
-no output). The recipes below are the same probes `verify.sh` runs.
+`verify.sh` exercises the 9 named containers plus 8 HTTP probes plus a
+prometheus scrape-state assertion plus a database-authentication probe. Every
+check should pass silently (exit 0, no output). The recipes below are the
+same probes `verify.sh` runs.
 
 ```bash
 # Container-level (no network)
@@ -199,6 +201,18 @@ curl -fsS "http://${PROM_HOST}:9090/-/ready"                          # promethe
 curl -fsS "http://${PROM_HOST}:9090/api/v1/targets?state=active" \
   | grep '"health":"up"'
 curl -fsS "http://localhost:${BACKEND_PORT:-8080}/healthz"             # backend
+# readiness — actually queries the database and redis (/healthz is liveness
+# only: it answers 200 even when the backend cannot reach its dependencies)
+curl -fsS "http://localhost:${BACKEND_PORT:-8080}/healthz/ready"
+# postgres authentication — connect over the container's own address, NOT
+# 127.0.0.1: pg_hba exempts loopback with `trust`, so only the network path
+# actually checks the password. The password is expanded inside the container
+# so it stays out of the host's process list.
+PG_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' postgres \
+  | awk '{print $1}')"
+docker exec postgres sh -c \
+  'PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$1" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select 1"' \
+  sh "${PG_IP}"
 curl -fsS "https://${PROM_HOST}:${CONSOLE_PORT:-443}/"                # console SPA
 # In-network reach for the console (catches Mac/OrbStack quirks where the
 # host-side EXTERNAL_IP bind may be unreachable even when the container is up).
@@ -268,11 +282,51 @@ reads `POSTGRES_PASSWORD` only when the data directory is first initialised;
 changing the value in `.env` afterwards has no effect — the volume still
 holds the old password, and the symptom is `P1000: Authentication failed`
 (or litellm failing to start, since it is `depends_on: litellm:
-service_healthy`). Recreating the volume is part of changing the password:
+service_healthy`).
+
+**You no longer have to recreate the volume.** `install.sh` treats `.env` as
+the single source of truth and aligns the *live* database to it on every
+install (password, role name and database name alike) — no data is lost:
 
 ```bash
-docker compose -p agent-platform down -v && ./install.sh up
+# edit POSTGRES_PASSWORD in .env, then
+./install.sh up
+# >>> postgres: password for role 'agentplatform_user' aligned with .env
 ```
+
+How that is possible without knowing the current password: the image's
+`pg_hba.conf` keeps `local all all trust` and `host all all 127.0.0.1/32
+trust`, so a connection from *inside* the container over the loopback
+interface is accepted without credentials — an `ALTER ROLE` is enough.
+install.sh connects over TCP (`-h 127.0.0.1`) rather than the unix socket
+on purpose: that is what distinguishes the entrypoint's init-phase
+temporary server (socket only) from the real one.
+
+Renaming the role (`POSTGRES_USER`) works too — the old role stays, and
+install.sh creates the new one (`SUPERUSER`).
+
+**verify.sh keeps an eye on this drift.** It connects with the `.env`
+password over the **network** path (the scram rule — not the loopback
+`trust` exemption) and reports:
+
+```
+✓ postgres accepts the .env password over the network path
+✗ postgres REJECTS the .env password (POSTGRES_PASSWORD does not match the volume)
+```
+
+The second line means the database and `.env` disagree: run `./install.sh up`
+to realign (or do it by hand — note that `down -v` is *not* the way to
+change a password):
+
+```bash
+docker compose -p agent-platform exec -T postgres \
+  psql -h 127.0.0.1 -U agentplatform_user -d postgres \
+  -c "ALTER USER agentplatform_user WITH PASSWORD 'the-new-password'"
+```
+
+**`down -v` deletes the whole data volume** (every row of real data). It is
+not a password-change procedure — only reach for it when you really want to
+start from an empty database.
 
 Then confirm the catalog actually landed in the DB (only non-empty when the
 `agent-platform-marketplace-dist-<v>` bundle was extracted — see below):
@@ -306,7 +360,7 @@ sidecar doesn't match. Check `docker compose logs marketplace-api` for the
 | `ADMIN_BOOTSTRAP_PASSWORD` | Admin login | `docker compose restart backend` |
 | `LITELLM_RECONCILE_*`, `POOL_SYNC_*`, `DB_MAX_*`, `SECRETS_AUDIT_ENABLED`, `SECRETS_ROTATION_INTERVAL_SECONDS` | Backend runtime tuning | `docker compose restart backend` |
 | `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY` | litellm admin API | `docker compose restart litellm` (and re-run any cached config that referenced the old key) |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | DB identity | **Not live-updatable** — requires re-install |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | DB identity | **Not live-updatable** — re-run `./install.sh up`, which aligns the live database to `.env` (no data loss) |
 | `IMAGE_REGISTRY` | Mirror all images to a private registry | `docker compose pull && docker compose up -d` |
 | `LITELLM_IMAGE` / `BACKEND_IMAGE` / `CONSOLE_IMAGE` / `POSTGRES_IMAGE` / `REDIS_IMAGE` / `PROMETHEUS_IMAGE` / `GRAFANA_IMAGE` | Per-service image tag | `docker compose pull && docker compose up -d` |
 

@@ -669,36 +669,164 @@ fi
 mkdir -p "${SCRIPT_DIR}/manifests/shared-spans"
 chmod 755 "${SCRIPT_DIR}/manifests/shared-spans"
 
+# ---------- reconcile the postgres identity with .env ----------
+# The postgres image applies POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB
+# ONLY while it initialises PGDATA — i.e. on the very first boot of the
+# volume. The entrypoint reads them in docker_init_database_dir and ignores
+# them on every later boot, so the live database keeps the identity it was
+# created with while .env keeps whatever the operator last edited.
+#
+# The apps build DATABASE_URL from the *current* .env, so the drift shows up
+# as "password authentication failed" / Prisma P1000 and the stack comes up
+# half-dead. The usual advice — "re-create the volume" — throws away every
+# row of real data to fix a credential.
+#
+# This makes .env authoritative: the live database is aligned to it. We can do
+# that without knowing the CURRENT password, because the image's pg_hba.conf
+# keeps `local all all trust` and `host all all 127.0.0.1/32 trust` — a
+# connection from inside the container over the loopback interface is
+# accepted without credentials.
+#
+# We deliberately connect over TCP (-h 127.0.0.1) instead of the unix
+# socket: during the first-boot init phase the entrypoint runs a temporary
+# server with `listen_addresses=''` (socket only), so a TCP connection is
+# what tells us the real server is up and the volume is initialised.
+compose() { docker compose -f "${COMPOSE_FILE}" --env-file "${ENV_FILE}" -p "${PROJECT_NAME}" "$@"; }
+
+reconcile_postgres_identity() {
+  local pg_user="${POSTGRES_USER:-agentplatform_user}"
+  local pg_pass="${POSTGRES_PASSWORD:-}"
+  local pg_db="${POSTGRES_DB:-agentplatform}"
+
+  if [[ -z "${pg_pass}" ]]; then
+    echo ">>> POSTGRES_PASSWORD is empty — skipping the database identity reconcile"
+    return 0
+  fi
+  # The role and the database name end up in SQL as quoted identifiers; keep
+  # them to the characters postgres allows for an unquoted name.
+  if [[ ! "${pg_user}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] \
+     || [[ ! "${pg_db}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo ">>> POSTGRES_USER/POSTGRES_DB are not valid postgres identifiers — skipping the reconcile" >&2
+    return 0
+  fi
+
+  # Wait for the final server. TCP opens only after the init phase finished.
+  local ready=0
+  for _ in $(seq 1 60); do
+    if compose exec -T postgres pg_isready -h 127.0.0.1 -U "${pg_user}" -d postgres >/dev/null 2>&1; then
+      ready=1; break
+    fi
+    sleep 2
+  done
+  if (( ready == 0 )); then
+    echo ">>> postgres did not open 127.0.0.1:5432 within 120s — skipping the database identity reconcile" >&2
+    return 0
+  fi
+
+  # Find a role we can connect as. The .env user is the natural candidate;
+  # if the operator renamed it, fall back to the bootstrap superuser names.
+  local connect_as="" candidate
+  for candidate in "${pg_user}" postgres agentplatform_user; do
+    if compose exec -T postgres psql -h 127.0.0.1 -U "${candidate}" -d postgres -Atc "select 1" >/dev/null 2>&1; then
+      connect_as="${candidate}"
+      break
+    fi
+  done
+  if [[ -z "${connect_as}" ]]; then
+    echo ">>> ERROR: cannot reach postgres as any known role — the database identity is unknown." >&2
+    echo "       Restore the original POSTGRES_USER in .env, or re-create the volume" >&2
+    echo "       (docker compose down -v) to start from an empty database." >&2
+    return 0
+  fi
+
+  # Does the .env role already exist?
+  local role_exists
+  role_exists="$(compose exec -T postgres psql -h 127.0.0.1 -U "${connect_as}" -d postgres -Atc \
+      "select 1 from pg_roles where rolname = '${pg_user}'" 2>/dev/null | tr -d '[:space:]')"
+
+  # Apply the identity. The password goes into a mode-600 temp file rather
+  # than onto a command line, so it never shows up in the process list. A
+  # single quote is escaped by doubling it (standard_conforming_strings = on,
+  # the postgres default; the SET makes that explicit).
+  local sql_file pw_literal
+  sql_file="$(mktemp -t pg-identity.XXXXXX)"
+  chmod 600 "${sql_file}"
+  pw_literal="${pg_pass//\'/\'\'}"
+  {
+    printf 'SET standard_conforming_strings = on;\n'
+    if [[ "${role_exists}" == "1" ]]; then
+      printf 'ALTER ROLE "%s" WITH LOGIN SUPERUSER PASSWORD %s;\n' "${pg_user}" "'${pw_literal}'"
+    else
+      printf 'CREATE ROLE "%s" WITH LOGIN SUPERUSER PASSWORD %s;\n' "${pg_user}" "'${pw_literal}'"
+    fi
+  } > "${sql_file}"
+  if compose exec -T postgres psql -h 127.0.0.1 -U "${connect_as}" -d postgres \
+       -v ON_ERROR_STOP=1 < "${sql_file}" >/dev/null 2>&1; then
+    if [[ "${role_exists}" == "1" ]]; then
+      echo ">>> postgres: password for role '${pg_user}' aligned with .env"
+    else
+      echo ">>> postgres: created role '${pg_user}' from .env"
+    fi
+  else
+    echo ">>> WARNING: could not align the postgres role with .env" >&2
+  fi
+  rm -f "${sql_file}"
+
+  # The database itself is created by the entrypoint at init time only —
+  # create it if the operator renamed POSTGRES_DB.
+  if ! compose exec -T postgres psql -h 127.0.0.1 -U "${connect_as}" -d postgres -Atc \
+       "select 1 from pg_database where datname = '${pg_db}'" 2>/dev/null | grep -q 1; then
+    if compose exec -T postgres psql -h 127.0.0.1 -U "${connect_as}" -d postgres \
+         -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${pg_db}\"" >/dev/null 2>&1; then
+      echo ">>> postgres: created database '${pg_db}'"
+    else
+      echo ">>> WARNING: could not create database '${pg_db}'" >&2
+    fi
+  fi
+}
+
 # ---------- apply ----------
-# Bring the stack up. The compose file uses only `./...` bind-mount paths
-# relative to its own dir (= ${SCRIPT_DIR}/manifests/), so no per-flavor
+# Phase 1 — the database first. It has to be up (and past its init phase)
+# before we can align its identity with .env, and the applications must not
+# start before that: they build DATABASE_URL from .env and would fail their
+# very first connection, coming up half-dead.
+echo ">>> starting the database (docker compose up -d postgres)"
+compose up -d postgres
+
+reconcile_postgres_identity
+
+# Phase 2 — everything else. The compose file uses only `./...` bind-mount
+# paths relative to its own dir (= ${SCRIPT_DIR}/manifests/), so no per-flavor
 # env vars need to be exported for the operator.
 echo ">>> starting stack (docker compose up -d)"
-docker compose \
-  -f "${COMPOSE_FILE}" \
-  --env-file "${ENV_FILE}" \
-  -p "${PROJECT_NAME}" \
-  up -d
+compose up -d
 
 # ---------- wait for the backend ----------
 # The backend runs its ent migrations on first boot, so on a fresh volume it
-# needs ~30-60s before /healthz answers. verify.sh probes that endpoint, and
+# needs ~30-60s before it serves traffic. verify.sh probes that endpoint, and
 # the smoke test would otherwise report a false failure on every cold
 # install. Poll until it answers, with a bounded budget — a genuinely broken
 # backend must still fall through to verify.sh's own error reporting.
-echo ">>> waiting for the backend to become healthy"
+#
+# Wait for /healthz/ready, not /healthz: the readiness probe actually
+# queries the database and redis, so it is the one that reflects a backend
+# which is up but cannot reach its dependencies. That matters right after a
+# database-credential rotation — the backend's connection pool has to
+# re-authenticate, and /healthz would call that "healthy" while the API is
+# still failing every query.
+echo ">>> waiting for the backend to become ready"
 backend_ready=0
 for _ in $(seq 1 60); do
-  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${BACKEND_PORT:-8080}/healthz" 2>/dev/null; then
+  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${BACKEND_PORT:-8080}/healthz/ready" 2>/dev/null; then
     backend_ready=1
     break
   fi
   sleep 2
 done
 if (( backend_ready == 1 )); then
-  echo ">>> backend is healthy"
+  echo ">>> backend is ready"
 else
-  echo ">>> backend did not become healthy within 120s — the smoke test below will report it" >&2
+  echo ">>> backend did not become ready within 120s — the smoke test below will report it" >&2
 fi
 
 # ---------- smoke test ----------

@@ -82,8 +82,20 @@ PROM_HOST="${EXTERNAL_IP:-127.0.0.1}"
 check_http "http://${PROM_HOST}:9090/-/ready"            "prometheus ready"
 # Verify prometheus is actually scraping litellm (requires bearer auth + the
 # rendered prometheus.yml). 1 = "up", 0 = "down" or unknown.
-up_targets="$(curl -fsS "http://${PROM_HOST}:9090/api/v1/targets?state=active" \
-              | grep -o '"health":"up"' | wc -l | tr -d ' ')"
+#
+# On a cold start litellm needs ~20-40s to migrate its schema, and
+# prometheus's first scrape of it fails until then — so poll for the scrape
+# to land instead of reporting a false failure on every fresh install. The
+# `|| true` also keeps a not-yet-listening prometheus from tripping
+# `set -o pipefail` and killing the script instead of reporting a failure.
+up_targets=0
+for _ in $(seq 1 30); do
+  up_targets="$(curl -fsS --max-time 5 "http://${PROM_HOST}:9090/api/v1/targets?state=active" 2>/dev/null \
+                | grep -o '"health":"up"' | wc -l | tr -d ' ' || true)"
+  [[ "${up_targets}" =~ ^[0-9]+$ ]] || up_targets=0
+  if [[ "${up_targets}" -ge 2 ]]; then break; fi
+  sleep 2
+done
 if [[ "${up_targets}" -ge 2 ]]; then
   echo "  ✓ prometheus scraping 2+ active targets (incl. litellm + self)"
 else
@@ -91,6 +103,46 @@ else
   fail=1
 fi
 check_http "http://localhost:${BACKEND_PORT:-8080}/healthz" "backend liveness (/healthz)"
+# /healthz is pure liveness — it answers 200 even when the database is
+# unreachable. /healthz/ready actually queries the database and redis, so it
+# is the probe that catches a credential drift (see the postgres check below).
+check_http "http://localhost:${BACKEND_PORT:-8080}/healthz/ready" "backend readiness (database + redis reachable)"
+
+# --- postgres credential drift -------------------------------------------
+# The postgres image applies POSTGRES_PASSWORD only when it initialises the
+# volume; every later boot ignores it. A rotated password in .env therefore
+# leaves the live database on the old one and the stack fails with
+# "password authentication failed" / Prisma P1000. Two probes:
+#   1) the running container's env vs .env → the container was never recreated
+#   2) an authenticated connection over the docker network (the scram path)
+#      → the live database itself rejects the password
+pg_running="$(docker inspect -f '{{.State.Running}}' postgres 2>/dev/null || echo false)"
+if [[ "${pg_running}" == "true" ]]; then
+  env_pw="$(grep -E '^POSTGRES_PASSWORD=' "${SCRIPT_DIR}/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)"
+  ctr_pw="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' postgres 2>/dev/null \
+            | grep -E '^POSTGRES_PASSWORD=' | head -1 | cut -d= -f2- || true)"
+  if [[ -n "${env_pw}" && -n "${ctr_pw}" && "${env_pw}" != "${ctr_pw}" ]]; then
+    echo "  ✗ the postgres container still runs with the PREVIOUS POSTGRES_PASSWORD"
+    echo "      (run './install.sh up' to recreate it and align the database)"
+    fail=1
+  else
+    # Connect to the container's own address — NOT 127.0.0.1, which pg_hba
+    # exempts with `trust` and would never check the password. The password is
+    # expanded inside the container so it stays out of the host's process list.
+    pg_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' postgres 2>/dev/null \
+             | awk '{print $1}')"
+    if [[ -z "${pg_ip}" ]]; then
+      echo "  ⚠ could not determine the postgres container IP — skipping the auth probe"
+    elif docker exec postgres sh -c \
+        'PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$1" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select 1"' \
+        sh "${pg_ip}" >/dev/null 2>&1; then
+      echo "  ✓ postgres accepts the .env password over the network path"
+    else
+      echo "  ✗ postgres REJECTS the .env password (POSTGRES_PASSWORD does not match the volume)"
+      fail=1
+    fi
+  fi
+fi
 # Console + grafana are bound to EXTERNAL_IP (not loopback) when set.
 check_http "http://${PROM_HOST}:${CONSOLE_PORT:-80}/"    "console reachable (EXTERNAL_IP)"
 # Also test console from inside the docker network (avoids Mac/OrbStack

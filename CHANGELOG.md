@@ -116,12 +116,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key are staged into `manifests/` (compose resolves relative bind-mount
   paths against the compose file's directory), which left a private key
   showing up as an untracked file in every `git status`.
+- **Rotating the database password silently did nothing.** The postgres
+  image applies `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` **only
+  while it initialises `PGDATA`** — the entrypoint reads them in
+  `docker_init_database_dir` and ignores them on every later boot. The live
+  database therefore kept the identity it was created with while `.env` kept
+  whatever the operator last edited, and the apps (which build `DATABASE_URL`
+  from the current `.env`) failed with `password authentication failed` /
+  Prisma `P1000`. The documented workaround — `down -v` — throws away every
+  row of real data to fix a credential.
+  - `install.sh` now treats `.env` as the single source of truth and aligns
+    the **live** database to it on every install: the role's password is
+    reset, a renamed `POSTGRES_USER` is created (`SUPERUSER`), a renamed
+    `POSTGRES_DB` is created. The data is untouched.
+  - It can do that without knowing the *current* password, because the
+    image's `pg_hba.conf` keeps `local all all trust` and `host all all
+    127.0.0.1/32 trust` — a connection from inside the container over the
+    loopback interface needs no credentials. install.sh connects over TCP
+    (`-h 127.0.0.1`) rather than the unix socket on purpose: that is what
+    distinguishes the entrypoint's init-phase temporary server (socket
+    only, `listen_addresses=''`) from the real one.
+  - The stack now comes up in two phases — the database first, then the
+    reconcile, then everything else — so the applications never start
+    against a database they cannot authenticate to.
+  - The password is applied through a mode-600 temp file rather than a
+    command line, so it never appears in the process list. A single quote is
+    escaped by doubling it (`standard_conforming_strings = on`).
+- **The postgres healthcheck could report "healthy" before the database
+  existed.** It probed the unix socket, and the entrypoint's init-phase
+  temporary server answers there too — so `depends_on: service_healthy`
+  (litellm, backend) could fire before the volume was initialised. It now
+  probes TCP, which only opens once the final server is up.
+- **verify.sh could not see a credential drift.** `/healthz` is
+  liveness-only (it answers 200 even when the database is unreachable), and
+  the backend's *existing* connection pool stays authenticated after a
+  password change — so a broken database passed the smoke test until the
+  pool happened to recycle. verify.sh now probes `/healthz/ready` (which
+  really queries the database and redis) and additionally authenticates
+  against the database over the **network** path — the scram rule, not the
+  loopback `trust` exemption that would accept any password:
+  ```
+  ✓ postgres accepts the .env password over the network path
+  ✗ postgres REJECTS the .env password (POSTGRES_PASSWORD does not match the volume)
+  ```
+  It also compares the running container's env against `.env`, which
+  catches the case where the container was never recreated after an edit.
+- **Every cold install reported a false "prometheus has only 1 active
+  up-target" failure.** On a fresh volume litellm needs ~20-40s to migrate
+  its schema, and prometheus's first scrape of it fails until then — the
+  check ran once, immediately, and gave up. verify.sh now polls for the
+  scrape to land (bounded at 60s). The same rewrite also stops a
+  not-yet-listening prometheus from tripping `set -o pipefail` and killing
+  the script outright instead of reporting a failed check.
 
 ### Changed
 - **`normalize_legacy_image_vars` now covers `MARKETPLACE_IMAGE`** — the
   install.sh helper strips a legacy `quay.io/vmware-ai/` prefix from the
   image variables so an operator who copies the old full-ref format does not
   end up with `quay.io/vmware-ai/quay.io/vmware-ai/...`.
+- **install.sh waits for the backend's *readiness*, not its liveness, before
+  running the smoke test.** `/healthz/ready` actually queries the database
+  and redis, so it reflects a backend that is up but cannot reach its
+  dependencies — which is exactly the state right after a database
+  credential rotation, when the connection pool has to re-authenticate.
+  `/healthz` called that "healthy" while the API was still failing every
+  query, which produced a false smoke-test failure on each rotation.
 
 ### Added (packaging)
 - **`make package-marketplace-dist`** — builds
