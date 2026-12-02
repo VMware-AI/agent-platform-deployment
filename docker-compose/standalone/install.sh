@@ -542,25 +542,40 @@ chmod 644 "${MARKETPLACE_DIST}/index.json" 2>/dev/null || true
 # 所以要把它们展平后放进 compose 挂载的那个可写目录
 # (manifests/marketplace/skills/)。
 #
-# 只在首次安装时铺（skills-index.json 不存在时）：skills 目录同时是 console
-# 上传技能后的落点，上传会让 marketplace-api 改写这里的 skills-index.json，
-# 重复 install 不能把它冲掉。
+# 索引与 zip 分开处理：
+#
+#   * 索引 —— 只在**不存在**时铺。skills 目录同时是 console 上传技能后的落点，
+#     上传会让 marketplace-api 把新技能合并进这里的 skills-index.json；
+#     重复 install 用 bundle 的索引盖回去会把运维上传的技能从目录里抹掉。
+#
+#   * zip —— **总是补齐**（已存在的不动）。索引引用的 zip 少一个，
+#     marketplace-api 的热加载就整片失败（"reload skills index: validate
+#     failed, keeping old"），技能目录静默变空 —— 而宿主目录看着是好的。
+#     只靠"索引在不在"来判断铺没铺过，会漏掉这种坏状态。
 MARKETPLACE_SKILLS="${MARKETPLACE_DIR}/skills"
+mkdir -p "${MARKETPLACE_SKILLS}"
 if [[ -f "${MARKETPLACE_DIST}/skills-index.json" && -d "${MARKETPLACE_DIST}/skills" ]]; then
-  if [[ -f "${MARKETPLACE_SKILLS}/skills-index.json" ]]; then
-    echo ">>> marketplace skills dir already populated — keeping existing skills"
-  else
-    mkdir -p "${MARKETPLACE_SKILLS}"
+  if [[ ! -f "${MARKETPLACE_SKILLS}/skills-index.json" ]]; then
     cp "${MARKETPLACE_DIST}/skills-index.json" "${MARKETPLACE_SKILLS}/"
-    # zips + sha256 sidecars（索引按裸文件名引用，所以是扁平拷贝）
-    find "${MARKETPLACE_DIST}/skills" -maxdepth 1 -type f \
-      \( -name '*.zip' -o -name '*.zip.sha256' \) \
-      -exec cp {} "${MARKETPLACE_SKILLS}/" \;
-    chmod 644 "${MARKETPLACE_SKILLS}"/* 2>/dev/null || true
-    echo ">>> marketplace skills staged: $(find "${MARKETPLACE_SKILLS}" -name '*.zip' | wc -l | tr -d ' ') skill zip(s)"
+    echo ">>> marketplace skills index staged from the dist bundle"
+  fi
+  # zips + sha256 sidecars（索引按裸文件名引用，所以是扁平拷贝）
+  staged=0
+  while IFS= read -r f; do
+    b="$(basename "${f}")"
+    [[ -f "${MARKETPLACE_SKILLS}/${b}" ]] && continue
+    cp "${f}" "${MARKETPLACE_SKILLS}/"
+    staged=$((staged + 1))
+  done < <(find "${MARKETPLACE_DIST}/skills" -maxdepth 1 -type f \
+             \( -name '*.zip' -o -name '*.zip.sha256' \) | sort)
+  chmod 644 "${MARKETPLACE_SKILLS}"/* 2>/dev/null || true
+  total="$(find "${MARKETPLACE_SKILLS}" -maxdepth 1 -name '*.zip' | wc -l | tr -d ' ')"
+  if (( staged > 0 )); then
+    echo ">>> marketplace skills staged: ${staged} file(s) added, ${total} skill zip(s) total"
+  else
+    echo ">>> marketplace skills already complete (${total} skill zip(s))"
   fi
 fi
-mkdir -p "${MARKETPLACE_SKILLS}"
 
 # backend 的 logo 缓存目录 —— 容器内 root 写、宿主可读。
 mkdir -p "${MARKETPLACE_DIR}/backend-data/logos"
@@ -664,6 +679,27 @@ docker compose \
   --env-file "${ENV_FILE}" \
   -p "${PROJECT_NAME}" \
   up -d
+
+# ---------- wait for the backend ----------
+# The backend runs its ent migrations on first boot, so on a fresh volume it
+# needs ~30-60s before /healthz answers. verify.sh probes that endpoint, and
+# the smoke test would otherwise report a false failure on every cold
+# install. Poll until it answers, with a bounded budget — a genuinely broken
+# backend must still fall through to verify.sh's own error reporting.
+echo ">>> waiting for the backend to become healthy"
+backend_ready=0
+for _ in $(seq 1 60); do
+  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${BACKEND_PORT:-8080}/healthz" 2>/dev/null; then
+    backend_ready=1
+    break
+  fi
+  sleep 2
+done
+if (( backend_ready == 1 )); then
+  echo ">>> backend is healthy"
+else
+  echo ">>> backend did not become healthy within 120s — the smoke test below will report it" >&2
+fi
 
 # ---------- smoke test ----------
 echo ">>> verify"

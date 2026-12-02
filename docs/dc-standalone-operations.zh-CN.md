@@ -241,6 +241,12 @@ marketplace 相关功能会静默地什么都不做：
 docker compose -p agent-platform exec backend env | grep MARKETPLACE_API_USERNAME
 ```
 
+**技能包上传上限 50 MiB。** 三层限制从外到内：console 的 nginx
+`client_max_body_size 64m` → backend 的 60 MiB 请求上限 → marketplace-api
+的 50 MiB 文件上限。上传更大的包会拿到 marketplace-api 的
+`bad_skill_zip` / `invalid_multipart`（400），**不是** nginx 的 413 — 说明
+请求已经走完了整条链路，只是包本身太大。
+
 再确认目录确实同步进了数据库（只有解压了
 `agent-platform-marketplace-dist-<v>` 完整包时才非空，见下文）：
 

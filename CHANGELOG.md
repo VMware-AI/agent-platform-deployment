@@ -81,6 +81,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   index … no such file or directory` every 10 s while the host side looked
   perfectly fine. The directory is now emptied in place
   (`find -mindepth 1 -delete`), which keeps the mount valid.
+- **The skills staging now self-heals.** It used to stage the bundled
+  skills only when `skills-index.json` was absent, which left a broken
+  state unrepaired: index present but the zips gone → the API's reload
+  fails validation (`reload skills index: validate failed, keeping old`),
+  the skill catalog silently empties, and the host directory looks fine.
+  The index is still only staged when missing (an upload rewrites it — the
+  upstream merges the new skill into it — so a re-run must not clobber the
+  operator's uploads), but the **zips are always topped up** to match.
+- **install.sh waits for the backend before running the smoke test.** The
+  backend runs its ent migrations on first boot and needs ~30-60 s before
+  `/healthz` answers, so every cold install reported a false
+  `backend liveness` failure. install.sh now polls `/healthz` (bounded at
+  120 s) before handing over to verify.sh.
 - **`verify.sh`'s otel-collector probe was a false negative.** The check
   assumed the collector rejects an empty protobuf body with 4xx/415;
   collector 0.110.0 answers **200** (an empty `ExportTraceServiceRequest`

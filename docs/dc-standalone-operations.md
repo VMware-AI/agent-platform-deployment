@@ -256,6 +256,13 @@ marketplace features silently do nothing:
 docker compose -p agent-platform exec backend env | grep MARKETPLACE_API_USERNAME
 ```
 
+**Skill packages are capped at 50 MiB.** Three limits, outermost first: the
+console's nginx `client_max_body_size 64m` → the backend's 60 MiB request
+cap → marketplace-api's 50 MiB file cap. A bigger package comes back as
+marketplace-api's `bad_skill_zip` / `invalid_multipart` (400) — **not** an
+nginx 413 — which means the request made it through the whole chain and the
+package itself was too big.
+
 Then confirm the catalog actually landed in the DB (only non-empty when the
 `agent-platform-marketplace-dist-<v>` bundle was extracted — see below):
 

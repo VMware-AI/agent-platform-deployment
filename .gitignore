@@ -62,6 +62,13 @@ docker-compose/**/manifests/*.crt
 docker-compose/**/manifests/*.key
 docker-compose/**/manifests/*.pem
 
+# --- sibling release bundles (operator-local) ---
+# install.sh probes for these next to the flavor dir: the offline image
+# bundle and the marketplace agent-package bundle. The operator extracts
+# them there; they are large, machine-local, and never part of the repo.
+docker-compose/agent-platform-images-*/
+docker-compose/agent-platform-marketplace-dist-*/
+
 # --- marketplace runtime state ---
 # The marketplace flavor's `manifests/marketplace/` holds two kinds of content:
 # release-package files (config.yaml, seed/, skills/.gitkeep — committed) and
