@@ -31,6 +31,34 @@ command -v openssl >/dev/null 2>&1 || { echo "ERROR: openssl not found" >&2; exi
 
 rand_hex() { openssl rand -hex "$1"; }
 
+# rand_password — a password that satisfies the backend's strength policy
+# (internal/auth.ValidatePasswordStrength: >= 12 chars AND at least one
+# UPPER, one lower and one digit).
+#
+# Plain hex is NOT enough: `openssl rand -hex` only ever emits [0-9a-f],
+# so it can never contain an uppercase character. The backend rejects it
+# with "password must include upper, lower, and digit characters" and
+# retries seeding the admin user forever — the backend then never serves
+# /healthz and the whole stack looks half-dead.
+rand_password() {
+  local pw
+  for _ in 1 2 3 4 5; do
+    # Trimming with ${pw:0:N} rather than `head` keeps the pipeline free of
+    # a SIGPIPE (which `set -o pipefail` would turn into a hard failure).
+    pw="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9')"
+    pw="${pw:0:24}"
+    if [[ ${#pw} -ge 12 \
+       && -n "$(printf '%s' "${pw}" | tr -dc 'A-Z')" \
+       && -n "$(printf '%s' "${pw}" | tr -dc 'a-z')" \
+       && -n "$(printf '%s' "${pw}" | tr -dc '0-9')" ]]; then
+      printf '%s' "${pw}"
+      return 0
+    fi
+  done
+  # Deterministic fallback — still policy-compliant.
+  printf 'Aa1%s' "$(openssl rand -hex 12)"
+}
+
 # 1) Copy the template as the starting point.
 cp "${TEMPLATE}" "${OUT}"
 
@@ -40,7 +68,7 @@ sed -i.bak \
   -e "s|^LITELLM_MASTER_KEY=.*|LITELLM_MASTER_KEY=sk-local-$(rand_hex 16)|" \
   -e "s|^LITELLM_SALT_KEY=.*|LITELLM_SALT_KEY=$(rand_hex 24)|" \
   -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$(rand_hex 24)|" \
-  -e "s|^ADMIN_BOOTSTRAP_PASSWORD=.*|ADMIN_BOOTSTRAP_PASSWORD=$(rand_hex 16)|" \
+  -e "s|^ADMIN_BOOTSTRAP_PASSWORD=.*|ADMIN_BOOTSTRAP_PASSWORD=$(rand_password)|" \
   -e "s|^MARKETPLACE_API_PASSWORD=.*|MARKETPLACE_API_PASSWORD=$(rand_hex 24)|" \
   "${OUT}"
 rm -f "${OUT}.bak"

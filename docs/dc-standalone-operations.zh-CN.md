@@ -247,6 +247,15 @@ docker compose -p agent-platform exec backend env | grep MARKETPLACE_API_USERNAM
 `bad_skill_zip` / `invalid_multipart`（400），**不是** nginx 的 413 — 说明
 请求已经走完了整条链路，只是包本身太大。
 
+**改了 `POSTGRES_PASSWORD` 之后连不上库？** postgres 只在**数据目录首次
+初始化**时读取 `POSTGRES_PASSWORD`，之后改 `.env` 里的值不会生效 —— 卷里
+存的还是旧密码，报错是 `P1000: Authentication failed`（或 litellm 起不来，
+因为它 `depends_on: litellm: service_healthy`）。要换密码得同时重建卷：
+
+```bash
+docker compose -p agent-platform down -v && ./install.sh up
+```
+
 再确认目录确实同步进了数据库（只有解压了
 `agent-platform-marketplace-dist-<v>` 完整包时才非空，见下文）：
 

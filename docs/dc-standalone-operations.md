@@ -263,6 +263,17 @@ marketplace-api's `bad_skill_zip` / `invalid_multipart` (400) — **not** an
 nginx 413 — which means the request made it through the whole chain and the
 package itself was too big.
 
+**Can't reach the database after changing `POSTGRES_PASSWORD`?** Postgres
+reads `POSTGRES_PASSWORD` only when the data directory is first initialised;
+changing the value in `.env` afterwards has no effect — the volume still
+holds the old password, and the symptom is `P1000: Authentication failed`
+(or litellm failing to start, since it is `depends_on: litellm:
+service_healthy`). Recreating the volume is part of changing the password:
+
+```bash
+docker compose -p agent-platform down -v && ./install.sh up
+```
+
 Then confirm the catalog actually landed in the DB (only non-empty when the
 `agent-platform-marketplace-dist-<v>` bundle was extracted — see below):
 

@@ -49,6 +49,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     browser-facing side moved.
 
 ### Fixed
+- **A fresh install could never bring the backend up.**
+  `generate-secrets.sh` filled `ADMIN_BOOTSTRAP_PASSWORD` with
+  `openssl rand -hex 16` — and plain hex only ever emits `[0-9a-f]`, so it
+  can never contain an uppercase character. The backend's password policy
+  (`auth.ValidatePasswordStrength`: upper + lower + digit) rejected it
+  with *"password must include upper, lower, and digit characters"*, and
+  the backend retried seeding the admin user forever — never serving
+  `/healthz`, so the whole stack came up half-dead. The generator now
+  produces a policy-compliant password (base64, verified to contain all
+  three character classes before it is used).
+  - Found by running the complete install from scratch: the first
+    `./install.sh` on a fresh checkout generates `.env` from
+    `.env.example` and the backend then never became healthy.
 - **`MARKETPLACE_API_USERNAME` had to be non-empty, and it was empty.** The
   backend's marketplace client only attaches the Basic-Auth header when the
   username is non-empty (`if c.cfg.Username != "" { req.SetBasicAuth(...) }`)
