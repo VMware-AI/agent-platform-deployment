@@ -229,7 +229,13 @@ services:
       # 和智能体 VM 访问到 —— 用对外可达地址，不能用 compose 服务名。
       MARKETPLACE_API_BASE_URL: ${MARKETPLACE_API_BASE_URL-}
       # Basic Auth —— marketplace-api 只校验密码，不校验用户名。
-      MARKETPLACE_API_USERNAME: ${MARKETPLACE_API_USERNAME-}
+      # 但用户名**不能为空**：backend 的 marketplacesync client 在
+      # `if c.cfg.Username != ""` 时才 SetBasicAuth，用户名为空就**根本不发
+      # 认证头** → marketplace-api 直接 401 → catalog / skills / config schema
+      # 三条链路全断（agentpkg 那侧不受影响，它硬编码用户名 "agentpkg"）。
+      # 上游只比密码，所以具体值随意，默认 marketplace（marketplace-api 自己
+      # 在用户名为空时也记作 "marketplace"）。
+      MARKETPLACE_API_USERNAME: ${MARKETPLACE_API_USERNAME:-marketplace}
       MARKETPLACE_API_PASSWORD: ${MARKETPLACE_API_PASSWORD-}
       # 自签证书 → 跳过上游 TLS 校验。换成 CA 签证书后置 false。
       MARKETPLACE_API_INSECURE: ${MARKETPLACE_API_INSECURE:-true}
@@ -411,11 +417,23 @@ services:
       # 技能仓库（可写）—— console「技能管理」页上传的 skill zip 落这里。
       - ./marketplace/skills:/var/lib/agent-marketplace/skills:rw
     restart: always
-    # No healthcheck — the marketplace-api image is debian-slim without
-    # wget/curl, so there's no in-container probe binary. The backend treats
-    # an unreachable upstream as a soft failure (the sync runner logs and
-    # retries on the next tick), and verify.sh probes /api/v1/health from
-    # the host.
+    # Healthcheck via openssl s_client — the marketplace-api image is
+    # debian-slim with no wget/curl/python3, but it DOES ship openssl.
+    # s_client does not verify the peer certificate by default, so the
+    # self-signed console cert is fine. /api/v1/health is the only
+    # anonymous endpoint (the router mounts it outside the Basic-Auth
+    # group), so no credentials are needed here.
+    #
+    # This is informational only — nothing depends on it: the backend
+    # treats an unreachable upstream as a soft failure (the sync runner
+    # logs and retries on the next tick), and verify.sh probes
+    # /api/v1/health from the host.
+    healthcheck:
+      test: ["CMD-SHELL", "printf 'GET /api/v1/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' | openssl s_client -connect 127.0.0.1:8443 -quiet 2>/dev/null | grep -m1 'HTTP/1.1 200' >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
 
 volumes:
   pg_data:

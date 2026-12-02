@@ -238,6 +238,24 @@ docker compose -p agent-platform logs backend | grep -i marketplace
   in `.env`.
 - `marketplace sync: disabled — invalid config: ...` → the URL is malformed.
 
+The container also carries a compose healthcheck (the marketplace-api image has
+no curl/wget, so the probe goes through `openssl s_client`):
+
+```bash
+docker compose -p agent-platform ps marketplace-api   # STATUS = healthy
+```
+
+**`MARKETPLACE_API_USERNAME` must not be empty.** The backend's marketplace
+client only attaches the Basic-Auth header when the username is non-empty —
+an empty value means *no* Authorization header at all, and marketplace-api
+answers 401 to every catalog / skills / schema request. The compose file
+defaults it to `marketplace`; if you overrode it to an empty string, the
+marketplace features silently do nothing:
+
+```bash
+docker compose -p agent-platform exec backend env | grep MARKETPLACE_API_USERNAME
+```
+
 Then confirm the catalog actually landed in the DB (only non-empty when the
 `agent-platform-marketplace-dist-<v>` bundle was extracted — see below):
 

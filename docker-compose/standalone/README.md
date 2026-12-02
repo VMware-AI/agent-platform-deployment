@@ -79,6 +79,13 @@ First run:
   bundle if the operator extracted it next to this directory, otherwise the
   empty-catalog seed shipped in `manifests/marketplace/seed/`. With the seed,
   the 「智能体市场」page is empty but everything else works.
+- `MARKETPLACE_API_USERNAME` must not be empty. The upstream only compares the
+  password, but the backend's marketplace client only attaches the Basic-Auth
+  header when the username is non-empty — an empty value means no
+  Authorization header at all → marketplace-api answers 401 → the catalog
+  sync, the skills proxy and the config-schema proxy all fail silently. The
+  compose file defaults it to `marketplace`; override it in `.env` only if you
+  want a different label.
 
 After it boots:
 - **Console (UI, externally accessible)**: `https://<EXTERNAL_IP}:${CONSOLE_PORT:-443}/`

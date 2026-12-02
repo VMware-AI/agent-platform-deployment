@@ -47,15 +47,17 @@ for c in litellm postgres redis litellm-prometheus \
 done
 
 # otel-collector OTLP/HTTP receiver — probe the TCP port only (no
-# /-/ready endpoint exposed; the contrib image is distroless). A bare
-# curl POST to /v1/traces returns 400/415 (collector parses the empty
-# body and rejects). A connection refused means the collector isn't
-# accepting traffic.
+# /-/ready endpoint exposed; the contrib image is distroless). Any HTTP
+# response proves the listener is up and speaking HTTP: the collector
+# answers 200 to an empty protobuf body (an empty ExportTraceServiceRequest
+# is a valid message) and 400/415 to a malformed one — collector 0.110.0
+# does NOT reject the empty body the way older versions did, so only a
+# 000 (connection refused / timeout) counts as "not reachable".
 otelp_probe="$(curl -sS -o /dev/null -w '%{http_code}' \
   --max-time 3 -X POST -H 'Content-Type: application/x-protobuf' \
   --data-binary '' http://127.0.0.1:4318/v1/traces 2>/dev/null || echo 000)"
 case "${otelp_probe}" in
-  4*|5*) echo "  ✓ otel-collector OTLP/HTTP receiver listening on 127.0.0.1:4318 (probe=${otelp_probe})" ;;
+  2*|4*|5*) echo "  ✓ otel-collector OTLP/HTTP receiver listening on 127.0.0.1:4318 (probe=${otelp_probe})" ;;
   *)     echo "  ✗ otel-collector OTLP/HTTP receiver not reachable (probe=${otelp_probe})"; fail=1 ;;
 esac
 # jsonl smoke — warning (not failure) on a fresh install with no requests yet.

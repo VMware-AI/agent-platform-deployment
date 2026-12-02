@@ -224,6 +224,23 @@ docker compose -p agent-platform logs backend | grep -i marketplace
   marketplace 相关功能整体关闭。查 `.env` 里的 `MARKETPLACE_API_BASE_URL`。
 - `marketplace sync: disabled — invalid config: ...` → URL 格式不对。
 
+容器还带了 compose healthcheck（marketplace-api 镜像里没有 curl/wget，
+探针走 `openssl s_client`）：
+
+```bash
+docker compose -p agent-platform ps marketplace-api   # STATUS = healthy
+```
+
+**`MARKETPLACE_API_USERNAME` 不能为空。** backend 的 marketplace client
+只在用户名非空时才带上 Basic Auth 认证头 —— 用户名为空就是**完全不发
+Authorization 头**，marketplace-api 对所有 catalog / skills / schema 请求
+一律回 401。compose 默认给 `marketplace`；如果你把它覆盖成了空字符串，
+marketplace 相关功能会静默地什么都不做：
+
+```bash
+docker compose -p agent-platform exec backend env | grep MARKETPLACE_API_USERNAME
+```
+
 再确认目录确实同步进了数据库（只有解压了
 `agent-platform-marketplace-dist-<v>` 完整包时才非空，见下文）：
 

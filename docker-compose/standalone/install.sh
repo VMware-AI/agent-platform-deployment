@@ -160,7 +160,7 @@ set_env_var() {
 normalize_legacy_image_vars() {
   local prefix="${IMAGE_REGISTRY:-quay.io/vmware-ai}/"
   local changed=0
-  for var in LITELLM_IMAGE BACKEND_IMAGE CONSOLE_IMAGE POSTGRES_IMAGE REDIS_IMAGE PROMETHEUS_IMAGE; do
+  for var in LITELLM_IMAGE BACKEND_IMAGE CONSOLE_IMAGE POSTGRES_IMAGE REDIS_IMAGE PROMETHEUS_IMAGE MARKETPLACE_IMAGE; do
     local val="${!var:-}"
     [[ -z "${val}" ]] && continue
     if [[ "${val}" == "${prefix}"* ]]; then
@@ -495,7 +495,18 @@ for candidate in "${SCRIPT_DIR}"/../agent-platform-marketplace-dist-*/dist; do
 done
 shopt -u nullglob
 
-rm -rf "${MARKETPLACE_DIST}"
+# 清空 dist/ 的**内容**，而不是删掉目录本身。
+#
+# dist/ 是 compose 的 bind-mount 源（./marketplace/dist → 容器内
+# /var/lib/agent-marketplace/dist）。`rm -rf` + `mkdir` 换掉目录 inode 后，
+# 已经在跑的 marketplace-api 容器仍然持着旧 inode 的挂载 —— 容器里
+# index.json 直接消失，API 每 10 秒的热加载全部失败
+# （"reload failed, keeping old agents index ... no such file or
+# directory"），而 install.sh 看到的宿主目录却是好的。保留目录 inode
+# 就不会打断已有容器的挂载。
+if [[ -d "${MARKETPLACE_DIST}" ]]; then
+  find "${MARKETPLACE_DIST}" -mindepth 1 -delete 2>/dev/null || true
+fi
 mkdir -p "${MARKETPLACE_DIST}/skills"
 if [[ -n "${MARKETPLACE_DIST_PKG}" && -f "${MARKETPLACE_DIST_PKG}/index.json" ]]; then
   echo ">>> using marketplace dist bundle: ${MARKETPLACE_DIST_PKG}"
@@ -517,6 +528,39 @@ else
   cp -R "${MARKETPLACE_SEEDS}/." "${MARKETPLACE_DIST}/"
 fi
 chmod 644 "${MARKETPLACE_DIST}/index.json" 2>/dev/null || true
+
+# ---------- marketplace skills 仓库落位 ----------
+# marketplace-api 的 skills_dir 是一个**扁平**目录（见 agent-marketplace-packages
+# internal/repo/dir.go）：
+#
+#     <skills_dir>/skills-index.json          ← 索引
+#     <skills_dir>/<name>-<src>-<ver>.zip     ← 技能包
+#     <skills_dir>/<name>-<src>-<ver>.zip.sha256
+#
+# 而 dist 包里的布局是 `dist/skills-index.json` + `dist/skills/*.zip` —— 索引和
+# zips **不在同一个目录**，API 按 skills_dir 去找就什么都找不到（skills=0）。
+# 所以要把它们展平后放进 compose 挂载的那个可写目录
+# (manifests/marketplace/skills/)。
+#
+# 只在首次安装时铺（skills-index.json 不存在时）：skills 目录同时是 console
+# 上传技能后的落点，上传会让 marketplace-api 改写这里的 skills-index.json，
+# 重复 install 不能把它冲掉。
+MARKETPLACE_SKILLS="${MARKETPLACE_DIR}/skills"
+if [[ -f "${MARKETPLACE_DIST}/skills-index.json" && -d "${MARKETPLACE_DIST}/skills" ]]; then
+  if [[ -f "${MARKETPLACE_SKILLS}/skills-index.json" ]]; then
+    echo ">>> marketplace skills dir already populated — keeping existing skills"
+  else
+    mkdir -p "${MARKETPLACE_SKILLS}"
+    cp "${MARKETPLACE_DIST}/skills-index.json" "${MARKETPLACE_SKILLS}/"
+    # zips + sha256 sidecars（索引按裸文件名引用，所以是扁平拷贝）
+    find "${MARKETPLACE_DIST}/skills" -maxdepth 1 -type f \
+      \( -name '*.zip' -o -name '*.zip.sha256' \) \
+      -exec cp {} "${MARKETPLACE_SKILLS}/" \;
+    chmod 644 "${MARKETPLACE_SKILLS}"/* 2>/dev/null || true
+    echo ">>> marketplace skills staged: $(find "${MARKETPLACE_SKILLS}" -name '*.zip' | wc -l | tr -d ' ') skill zip(s)"
+  fi
+fi
+mkdir -p "${MARKETPLACE_SKILLS}"
 
 # backend 的 logo 缓存目录 —— 容器内 root 写、宿主可读。
 mkdir -p "${MARKETPLACE_DIR}/backend-data/logos"

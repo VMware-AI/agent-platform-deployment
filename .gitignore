@@ -53,6 +53,15 @@ docker-compose/**/shared-spans/*
 docker-compose/**/certs/
 docker-compose/**/certs/**
 
+# install.sh also *stages* the operator's cert + key into the compose
+# file's dir (manifests/) — compose resolves relative bind-mount paths
+# against the compose file, not the install script. The staged key is a
+# private key: it must never show up as an untracked file in the
+# operator's `git status`, let alone get committed.
+docker-compose/**/manifests/*.crt
+docker-compose/**/manifests/*.key
+docker-compose/**/manifests/*.pem
+
 # --- marketplace runtime state ---
 # The marketplace flavor's `manifests/marketplace/` holds two kinds of content:
 # release-package files (config.yaml, seed/, skills/.gitkeep — committed) and

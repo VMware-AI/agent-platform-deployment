@@ -34,6 +34,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`MARKETPLACE_API_INSECURE=true`), the VMs use `--skip-cert-verify`.
   - New host port `${MARKETPLACE_PORT:-8443}`, bound to `BIND_IP` — it has to
     be open to the agent VM network, not just the management network.
+  - `marketplace-api` carries a compose healthcheck. The image has no
+    curl/wget/python3, so the probe goes through `openssl s_client` against
+    the anonymous `/api/v1/health` endpoint (`s_client` does not verify the
+    peer certificate by default, so the self-signed console cert is fine).
+    Nothing depends on it — the backend treats an unreachable upstream as a
+    soft failure — it only makes `docker compose ps` report `healthy`.
+  - The console-facing marketplace endpoints live under the backend's
+    **`/v1/`** prefix (`/v1/skills/upload`, `/v1/skills/download/...`,
+    `/v1/skills/version/...`, `/v1/marketplace/agents/.../config/schema`),
+    matching the console image's existing nginx `location ^~ /v1/` proxy —
+    no extra nginx location is needed. The backend's *outbound* calls to
+    marketplace-api keep marketplace-api's own `/api/v1/...` shape; only the
+    browser-facing side moved.
+
+### Fixed
+- **`MARKETPLACE_API_USERNAME` had to be non-empty, and it was empty.** The
+  backend's marketplace client only attaches the Basic-Auth header when the
+  username is non-empty (`if c.cfg.Username != "" { req.SetBasicAuth(...) }`)
+  — an empty value means *no* Authorization header at all, and marketplace-api
+  answers 401 to every catalog / skills / config-schema request. The upstream
+  only ever compares the *password*, so the label itself is irrelevant, but
+  the field has to be present. The compose file now defaults it to
+  `marketplace` (which is also what marketplace-api records when it sees an
+  empty username), and `.env.example` documents the constraint.
+  - `agentpkg` on the VM side is unaffected — it hardcodes the username
+    `agentpkg`.
+- **The bundled skills were never reachable.** `marketplace-api` serves
+  skills from `skills_dir`, which upstream defines as a **flat** directory
+  (`<skills_dir>/skills-index.json` + `<name>-<src>-<ver>.zip` + `.sha256`
+  sidecars, all in one directory — see `agent-marketplace-packages`
+  `internal/repo/dir.go`). The dist bundle instead ships
+  `dist/skills-index.json` + `dist/skills/*.zip`, i.e. the index and the
+  zips in *different* directories. Installing the bundle into the read-only
+  `dist/` mount therefore left the skill catalog empty (`skills=0`) even
+  though the agent catalog synced fine. `install.sh` now flattens the
+  bundled skills into the writable `manifests/marketplace/skills/` mount.
+  - Staging happens only on first install (when the skills dir has no
+    `skills-index.json`): that directory is also the upload target, and an
+    upload rewrites the index there — a re-run must not clobber it.
+- **`install.sh` no longer replaces the `marketplace/dist/` directory
+  inode.** `manifests/marketplace/dist/` is a bind-mount source, so the
+  previous `rm -rf` + `mkdir` left already-running `marketplace-api`
+  containers holding a mount to the deleted inode — the container saw
+  `index.json` disappear and logged `reload failed, keeping old agents
+  index … no such file or directory` every 10 s while the host side looked
+  perfectly fine. The directory is now emptied in place
+  (`find -mindepth 1 -delete`), which keeps the mount valid.
+- **`verify.sh`'s otel-collector probe was a false negative.** The check
+  assumed the collector rejects an empty protobuf body with 4xx/415;
+  collector 0.110.0 answers **200** (an empty `ExportTraceServiceRequest`
+  is a valid message). Any HTTP response now counts as "listening" — only
+  `000` (connection refused) fails.
+- **install.sh's staged TLS key is now gitignored.** The operator's cert and
+  key are staged into `manifests/` (compose resolves relative bind-mount
+  paths against the compose file's directory), which left a private key
+  showing up as an untracked file in every `git status`.
+
+### Changed
+- **`normalize_legacy_image_vars` now covers `MARKETPLACE_IMAGE`** — the
+  install.sh helper strips a legacy `quay.io/vmware-ai/` prefix from the
+  image variables so an operator who copies the old full-ref format does not
+  end up with `quay.io/vmware-ai/quay.io/vmware-ai/...`.
 
 ### Added (packaging)
 - **`make package-marketplace-dist`** — builds
