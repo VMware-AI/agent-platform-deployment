@@ -14,16 +14,37 @@ via `make run`), pointed at the parent + litellm stacks.
 ## Install (release tarball)
 
 ```bash
-tar -xzf agent-platform-images-<v>.tar.gz         # → ./images/
-tar -xzf agent-platform-dc-distribution-<v>.tar.gz # → ./dc-distribution/
-cd dc-distribution
+tar -xzf agent-platform-dc-distribution-<v>.tar.gz # → ./agent-platform-dc-distribution-<v>/
+cd agent-platform-dc-distribution-<v>
 cp .env.example .env                              # edit
-./install.sh
+./install.sh                                      # pulls the images from the registry
 ```
 
 `install.sh` brings up both compose projects (`-p agent-platform` for the
-parent, `-p agent-platform-litellm` for the litellm substack), loads images
-from `../images/images.tar.gz`, and verifies.
+parent, `-p agent-platform-litellm` for the litellm substack) and verifies.
+
+This release ships **no** offline image bundle. For an air-gapped install,
+export your own and leave it as a **sibling** of the flavor dir —
+`install.sh` then `docker load`s `../agent-platform-images-*/images/images.tar.gz`
+instead of pulling:
+
+```bash
+# 1. export on a host that can reach quay.io
+#    (origin-images-list.txt is the canonical list of what to pull)
+make package-images-amd64      # → dist/agent-platform-images-<ver>-amd64.tar.gz
+
+# 2. extract it as a sibling of the flavor dir
+tar -xzf "agent-platform-images-<ver>-amd64.tar.gz"
+
+# 3. install
+./install.sh
+#    or, if the bundle lives elsewhere:
+./install.sh --images=/path/to/images/images.tar.gz
+```
+
+See the root
+[README's offline section](../../README.md#offline-install-build-your-own-image-bundle)
+for the full export procedure.
 
 ## Dev (source tree)
 

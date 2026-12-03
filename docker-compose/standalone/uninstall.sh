@@ -61,6 +61,8 @@ WARNING: --purge will permanently delete:
       ${SCRIPT_DIR}/manifests/otel-collector/config.yaml
       ${SCRIPT_DIR}/manifests/otel-collector/env
       ${SCRIPT_DIR}/manifests/shared-spans/    # runtime jsonl — wipe
+      ${SCRIPT_DIR}/manifests/marketplace/dist/          # agent package dist — wipe
+      ${SCRIPT_DIR}/manifests/marketplace/backend-data/  # logo cache — wipe
 
   This cannot be undone. Losing .secrets_encryption_key will strand every
   encrypted credential (rotate key BEFORE purging if you need to recover).
@@ -100,6 +102,12 @@ if [[ ${PURGE} -eq 1 ]]; then
   rm -f  "${SCRIPT_DIR}/manifests/otel-collector/env"
   # Runtime jsonl — bind-mounted host dir; wipe so the next install starts clean.
   rm -rf "${SCRIPT_DIR}/manifests/shared-spans"
+  # Marketplace runtime state — the agent-package dist/ (re-populated from the
+  # dist bundle / seed on the next install) and the backend's logo cache.
+  # NOTE: manifests/marketplace/{config.yaml,seed/,skills/.gitkeep} are
+  # release-package content — they stay.
+  rm -rf "${SCRIPT_DIR}/manifests/marketplace/dist"
+  rm -rf "${SCRIPT_DIR}/manifests/marketplace/backend-data"
 
   # Intentionally do NOT remove "${SCRIPT_DIR}/../agent-platform-images-*/":
   # that's the offline image-bundle dir the operator extracted alongside the

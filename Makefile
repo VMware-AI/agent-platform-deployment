@@ -1,19 +1,25 @@
 # agent-platform-deployment — top-level Makefile
 #
-# Builds **5 self-contained release tarballs** (one per flavor + one for the
-# shared image bundle) under dist/:
+# Builds **6 self-contained release tarballs** (one per flavor + one for the
+# shared image bundle + one for the marketplace dist) under dist/:
 #
 #   agent-platform-images-<v>.tar.gz                  (offline image bundle)
 #   agent-platform-dc-standalone-<v>.tar.gz
 #   agent-platform-dc-distribution-<v>.tar.gz
 #   agent-platform-k8s-standalone-<v>.tar.gz          (helm-based)
 #   agent-platform-k8s-ha-<v>.tar.gz                  (helm-based)
+#   agent-platform-marketplace-dist-<v>.tar.gz        (agent packages + skills)
 #
 # Each per-flavor tarball is **self-contained** — install.sh, verify.sh,
 # uninstall.sh, manifest.yaml, .env.example, manifests/, scripts/ all live
 # at the tarball root. The image bundle is shipped separately so the
 # operator can extract both as siblings and `install.sh` finds the images
 # automatically at `../agent-platform-images-<v>-<arch>/images/images.tar.gz`.
+#
+# The marketplace dist bundle is shipped separately too (441MB of agent
+# packages). `install.sh` picks it up when the operator extracts it as a
+# sibling at `../agent-platform-marketplace-dist-<v>/dist`; without it the
+# flavor still installs, just with an empty agent catalog.
 #
 # See README.md for the full picture and target-environment usage.
 
@@ -55,6 +61,7 @@ HELM_CHART_K8S_STANDALONE := k8s/standalone/manifests/helm
 HELM_CHART_K8S_HA         := k8s/ha/manifests/helm
 
 .PHONY: help package package-images package-images-amd64 package-images-arm64 \
+        package-marketplace-dist \
         package-dc-standalone package-dc-distribution \
         package-k8s-standalone package-k8s-ha package-all verify lint lint-shell \
         clean tree render-standalone render-ha test
@@ -90,6 +97,62 @@ package-images: package-images-amd64 package-images-arm64 ## Build both per-arch
 	@echo ">>> both per-arch image bundles in $(DIST_DIR)/"
 	@ls -1 $(RELEASE_DIR_IMAGES_PREFIX)-*.tar.gz 2>/dev/null || true
 
+# ----- marketplace dist bundle (agent packages + skills) -----
+# marketplace-api (agent-marketplace-packages) serves the agent packages and
+# skill zips out of a `dist/` directory. At startup it loads dist/index.json
+# and exits(1) if it's missing — and also exits(1) if any tarball the index
+# references is absent or its sha256 sidecar doesn't match. So the dist has to
+# be shipped whole, or not at all (the flavor then falls back to an empty
+# catalog seed and the「智能体市场」page is empty).
+#
+# The source is the agent-marketplace-packages repo's dist/, which is NOT in
+# git — it's produced by `agentpkg package build` + `agentpkg package reindex`.
+# Build it there first, then point MARKETPLACE_DIST_SRC at it (default: the
+# sibling checkout).
+#
+# Deliberately NOT part of `package-all` — 441MB, and only the dc-standalone
+# flavor consumes it today.
+MARKETPLACE_DIST_SRC ?= ../agent-marketplace-packages/dist
+RELEASE_DIR_MKT_DIST  := $(DIST_DIR)/agent-platform-marketplace-dist-$(VERSION)
+
+.PHONY: package-marketplace-dist
+package-marketplace-dist: ## Build the marketplace dist bundle (agent packages + skill zips)
+	@if [ ! -f "$(MARKETPLACE_DIST_SRC)/index.json" ]; then \
+		echo "ERROR: $(MARKETPLACE_DIST_SRC)/index.json not found." >&2; \
+		echo "       Build the dist first in agent-marketplace-packages:" >&2; \
+		echo "         agentpkg package build <agent> <source> <version> --out dist" >&2; \
+		echo "         agentpkg package reindex --out dist" >&2; \
+		echo "       Or override the source: make package-marketplace-dist MARKETPLACE_DIST_SRC=<path>" >&2; \
+		exit 1; \
+	fi
+	@echo ">>> packaging marketplace dist from $(MARKETPLACE_DIST_SRC)"
+	@rm -rf $(RELEASE_DIR_MKT_DIST)
+	@mkdir -p $(RELEASE_DIR_MKT_DIST)/dist
+	@cp -R $(MARKETPLACE_DIST_SRC)/. $(RELEASE_DIR_MKT_DIST)/dist/
+	@# macOS noise — never belongs in a release artifact.
+	@find $(RELEASE_DIR_MKT_DIST)/dist -name '.DS_Store' -delete 2>/dev/null || true
+	@find $(RELEASE_DIR_MKT_DIST)/dist -name '._*' -delete 2>/dev/null || true
+	@echo "    verifying tarball sha256 sidecars"
+	@cd $(RELEASE_DIR_MKT_DIST)/dist && for t in *.tar.gz; do \
+		[ -e "$$t" ] || continue; \
+		if [ ! -f "$$t.sha256" ]; then \
+			echo "      MISSING SIDECAR $$t.sha256" >&2; exit 1; \
+		fi; \
+		expected="$$(awk '{print $$1; exit}' "$$t.sha256")"; \
+		actual="$$(sha256sum "$$t" | awk '{print $$1}')"; \
+		if [ "$$expected" = "$$actual" ]; then \
+			echo "      OK   $$t"; \
+		else \
+			echo "      FAIL $$t" >&2; \
+			echo "        expected: $$expected" >&2; \
+			echo "        actual:   $$actual" >&2; \
+			exit 1; \
+		fi; \
+	done
+	@cd $(DIST_DIR) && COPYFILE_DISABLE=1 tar --no-xattrs --exclude='.DS_Store' --exclude='._*' \
+		-czf agent-platform-marketplace-dist-$(VERSION).tar.gz agent-platform-marketplace-dist-$(VERSION)
+	@echo ">>> $(DIST_DIR)/agent-platform-marketplace-dist-$(VERSION).tar.gz"
+
 # ----- dc-standalone -----
 # Source tree and tarball share the same layout:
 #   <flavor-root>/
@@ -118,6 +181,7 @@ package-dc-standalone: ## Build dc-standalone self-contained tarball
 	@cp docs/README.md                           $(RELEASE_DIR_DC_STANDALONE)/DOCS-README.md
 	@cp -RL docker-compose/standalone/manifests/. $(RELEASE_DIR_DC_STANDALONE)/manifests/
 	@cp -RL docker-compose/standalone/scripts/.   $(RELEASE_DIR_DC_STANDALONE)/scripts/
+	@cp $(COMMON_SCRIPTS)/locate-bundle.sh       $(RELEASE_DIR_DC_STANDALONE)/scripts/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml
 	@rm -f $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_DC_STANDALONE)/install.sh $(RELEASE_DIR_DC_STANDALONE)/verify.sh \
@@ -145,6 +209,7 @@ package-dc-distribution: ## Build dc-distribution self-contained tarball
 	@cp $(COMMON_SCRIPTS)/preflight.sh         $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
 	@cp $(COMMON_SCRIPTS)/load-images.sh        $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
 	@cp $(COMMON_SCRIPTS)/generate-secrets.sh   $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
+	@cp $(COMMON_SCRIPTS)/locate-bundle.sh      $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_DC_DISTRIBUTION)/manifest.yaml
 	@rm -f $(RELEASE_DIR_DC_DISTRIBUTION)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_DC_DISTRIBUTION)/install.sh $(RELEASE_DIR_DC_DISTRIBUTION)/verify.sh \
@@ -171,6 +236,7 @@ package-k8s-standalone: ## Build k8s-standalone (helm-based) self-contained tarb
 	@cp $(COMMON_SCRIPTS)/preflight.sh         $(RELEASE_DIR_K8S_STANDALONE)/scripts/
 	@cp $(COMMON_SCRIPTS)/load-images.sh        $(RELEASE_DIR_K8S_STANDALONE)/scripts/
 	@cp $(COMMON_SCRIPTS)/generate-secrets.sh   $(RELEASE_DIR_K8S_STANDALONE)/scripts/
+	@cp $(COMMON_SCRIPTS)/locate-bundle.sh      $(RELEASE_DIR_K8S_STANDALONE)/scripts/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_K8S_STANDALONE)/manifest.yaml
 	@rm -f $(RELEASE_DIR_K8S_STANDALONE)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_K8S_STANDALONE)/install.sh $(RELEASE_DIR_K8S_STANDALONE)/verify.sh \
@@ -194,6 +260,7 @@ package-k8s-ha: ## Build k8s-ha (helm-based) self-contained tarball
 	@cp $(COMMON_SCRIPTS)/preflight.sh         $(RELEASE_DIR_K8S_HA)/scripts/
 	@cp $(COMMON_SCRIPTS)/load-images.sh        $(RELEASE_DIR_K8S_HA)/scripts/
 	@cp $(COMMON_SCRIPTS)/generate-secrets.sh   $(RELEASE_DIR_K8S_HA)/scripts/
+	@cp $(COMMON_SCRIPTS)/locate-bundle.sh      $(RELEASE_DIR_K8S_HA)/scripts/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_K8S_HA)/manifest.yaml
 	@rm -f $(RELEASE_DIR_K8S_HA)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_K8S_HA)/install.sh $(RELEASE_DIR_K8S_HA)/verify.sh \

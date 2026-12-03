@@ -107,7 +107,12 @@ services:
       - pg_data:/var/lib/postgresql/data
       - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentplatform_user} -d ${POSTGRES_DB:-agentplatform}"]
+      # Probe over TCP, not the unix socket: while the entrypoint initialises
+      # a fresh volume it runs a temporary server with `listen_addresses=''`
+      # (socket only), so a socket-based probe would report "healthy" before
+      # the database actually exists. TCP only opens once the final server is
+      # up — which is what `depends_on: service_healthy` is meant to mean.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-agentplatform_user} -d ${POSTGRES_DB:-agentplatform}"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -218,6 +223,31 @@ services:
       AGENT_KEEP_VERSIONS: ${AGENT_KEEP_VERSIONS-}
       AGENT_USER: ${AGENT_USER-}
       ENV_SCOPE_ENABLED: ${ENV_SCOPE_ENABLED-}
+      # ---- Marketplace (agent-marketplace-packages) ----
+      # 上游 registry 根地址。backend 用它同步 catalog (/api/v1/index.json)、
+      # 技能索引 (/api/v1/skills-index.json)、包配置契约
+      # (/api/v1/agents/.../config/schema)，并代理技能上传/下载给 console。
+      #
+      # 同一个地址会被原样写进 agent VM 的 guestinfo
+      # (agentmgr.agent_marketplace_url) → OVA 的 firstboot 脚本拿它跑
+      # `agentpkg login --server $URL`。所以它必须**同时**被 backend 容器
+      # 和智能体 VM 访问到 —— 用对外可达地址，不能用 compose 服务名。
+      MARKETPLACE_API_BASE_URL: ${MARKETPLACE_API_BASE_URL-}
+      # Basic Auth —— marketplace-api 只校验密码，不校验用户名。
+      # 但用户名**不能为空**：backend 的 marketplacesync client 在
+      # `if c.cfg.Username != ""` 时才 SetBasicAuth，用户名为空就**根本不发
+      # 认证头** → marketplace-api 直接 401 → catalog / skills / config schema
+      # 三条链路全断（agentpkg 那侧不受影响，它硬编码用户名 "agentpkg"）。
+      # 上游只比密码，所以具体值随意，默认 marketplace（marketplace-api 自己
+      # 在用户名为空时也记作 "marketplace"）。
+      MARKETPLACE_API_USERNAME: ${MARKETPLACE_API_USERNAME:-marketplace}
+      MARKETPLACE_API_PASSWORD: ${MARKETPLACE_API_PASSWORD-}
+      # 自签证书 → 跳过上游 TLS 校验。换成 CA 签证书后置 false。
+      MARKETPLACE_API_INSECURE: ${MARKETPLACE_API_INSECURE:-true}
+      # 后台同步周期（秒）；0 = 只保留手动同步。
+      MARKETPLACE_SYNC_INTERVAL_SECONDS: ${MARKETPLACE_SYNC_INTERVAL_SECONDS:-300}
+      # logo 缓存根目录（volume 挂载点，见下方 volumes）。
+      MARKETPLACE_DATA_DIR: /var/lib/agentplatform/marketplace
       # Request-log ingest — reads the jsonl written by the otel-collector
       # service into the bind-mounted ./shared-spans dir. REQUESTLOG_SHARED_DIR
       # is hardcoded /shared here (matches backend's deploy/README.md §5 Form A);
@@ -229,6 +259,10 @@ services:
       # bind-mount on the otel-collector side). The backend's requestlog
       # file_ingest worker reads this dir at REQUESTLOG_INGEST_INTERVAL_SECONDS.
       - ./shared-spans:/shared
+      # Marketplace logo 缓存 — 同步时每个模板的 logo 写进
+      # <MarketplaceDataDir>/logos/，静态 handler 从 /static/marketplace-logos/
+      # 读出来给 console 的卡片用。bind-mount 到宿主，容器重建后不用重下 logo。
+      - ./marketplace/backend-data:/var/lib/agentplatform/marketplace
     restart: always
 
   # ---------------------------------------------------------------------------
@@ -245,11 +279,24 @@ services:
       backend:
         condition: service_started
     ports:
-      # 443 = HTTPS entry (TLS terminated by the console image; SSL_ENABLE=true).
-      #  80 = plain-HTTP listener that 301-redirects to 443 (SSL_REDIRECT=true).
-      # Both ports hardcoded — this flavor always serves HTTPS in prod.
-      - "${BIND_IP:-0.0.0.0}:443:443"
-      - "${BIND_IP:-0.0.0.0}:80:80"
+      # Two listeners in the console image:
+      #   :443 = HTTPS entry (TLS terminated by the console image; SSL_ENABLE=true)
+      #   :80  = plain-HTTP listener that 301-redirects to :443 (SSL_REDIRECT=true)
+      #
+      # CONSOLE_HTTPS_PORT is the HOST port for the HTTPS entry; the container
+      # always listens on 443. It has to be configurable: on Linux, binding 443
+      # as a non-root user needs CAP_NET_BIND_SERVICE, so an appliance install
+      # without that capability moves the console to e.g. 8443.
+      #
+      # CONSOLE_HTTP_PORT is the HOST port for the plain-HTTP redirect entry
+      # (container :80).
+      #
+      # The redirect target follows CONSOLE_HTTPS_PORT via SSL_PUBLIC_PORT (the
+      # console image renders `return 301 https://$host:<SSL_PUBLIC_PORT>...`;
+      # `$host` alone carries no port and would bounce the browser at a dead
+      # :443 once the HTTPS entry has moved).
+      - "${BIND_IP:-0.0.0.0}:${CONSOLE_HTTPS_PORT:-443}:443"
+      - "${BIND_IP:-0.0.0.0}:${CONSOLE_HTTP_PORT:-80}:80"
     environment:
       # In-network backend URL — service name, NOT 127.0.0.1 (which would
       # resolve to the console container's own loopback and 502 /query).
@@ -261,6 +308,10 @@ services:
       # each into the canonical container path.
       SSL_ENABLE: "true"
       SSL_REDIRECT: "true"
+      # The port the HTTPS listener is PUBLISHED on — the redirect target.
+      # Must track CONSOLE_HTTPS_PORT or the plain-HTTP entry point bounces
+      # the browser at a port nothing is listening on.
+      SSL_PUBLIC_PORT: "${CONSOLE_HTTPS_PORT:-443}"
       SSL_CERT_PATH: /etc/nginx/certs/tls.crt
       SSL_KEY_PATH:  /etc/nginx/certs/tls.key
     volumes:
@@ -339,6 +390,72 @@ services:
     # gate compose startup. The 30s startup window after the dep gate opens is
     # generous enough — if the collector exits after start, that's the worker's
     # log surface, not compose's concern.
+
+  # ---------------------------------------------------------------------------
+  # marketplace-api (agent-marketplace-packages) — agent 包仓库 + 技能仓库 +
+  # 包配置契约（config/schema.json + example.*）。
+  #
+  # 消费者：
+  #   - backend 容器：定时同步 catalog 进 agent_marketplace_templates 表，
+  #     并代理技能上传/下载与包配置 schema 给 console。
+  #   - 智能体 VM：OVA 的 firstboot 脚本跑
+  #     `agentpkg login --server $MARKETPLACE_API_BASE_URL --password ...`
+  #     → 之后装 agent 包也从这里拉。
+  #
+  # 两个消费者用的是同一个 MARKETPLACE_API_BASE_URL，所以这个服务必须
+  # **对外可达**（不是 compose 内网地址）。
+  #
+  # dist/ 的来源（install.sh 落位）：
+  #   - agent-platform-marketplace-dist-<v>/ 独立包（完整 agent 包 + skills）
+  #   - manifests/marketplace/seed/（空 catalog 兜底）
+  # 两条路径的落点都是 manifests/marketplace/dist —— marketplace-api 启动时
+  # 必须读到 dist/index.json，否则进程直接退出。
+  # ---------------------------------------------------------------------------
+  marketplace-api:
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${MARKETPLACE_IMAGE:-agent-marketplace-api:latest}
+    container_name: marketplace-api
+    ports:
+      # 对外可达 —— backend 容器用它同步 catalog，智能体 VM 用同一个地址跑
+      # agentpkg login。HTTPS 终结在容器内（复用 console 的证书）。
+      - "${BIND_IP:-0.0.0.0}:${MARKETPLACE_PORT:-8443}:8443"
+    environment:
+      # Basic Auth 密码 —— config.yaml 的 auth.password_env 指向这个变量名。
+      # marketplace-api 只校验密码，不校验用户名。
+      MARKETPLACE_API_PASSWORD: ${MARKETPLACE_API_PASSWORD}
+      # 与 config.yaml 等价的 env 覆盖（env 优先于 YAML）—— 运维改行为不用动文件。
+      MARKETPLACE_API_LISTEN: "0.0.0.0:8443"
+      MARKETPLACE_API_DIST_DIR: "/var/lib/agent-marketplace/dist"
+      MARKETPLACE_API_SKILLS_DIR: "/var/lib/agent-marketplace/skills"
+      MARKETPLACE_API_LOG_LEVEL: "info"
+    volumes:
+      # 配置（只读）—— 与 compose 文件同目录。
+      - ./marketplace/config.yaml:/etc/agent-marketplace/config.yaml:ro
+      # TLS 证书（只读）—— 复用 console 那套（install.sh 把 SSL_CERT_PATH /
+      # SSL_KEY_PATH 暂存到 manifests/ 并回写 .env，所以这里的路径是绝对路径）。
+      - ${SSL_CERT_PATH}:/etc/agent-marketplace/tls/tls.crt:ro
+      - ${SSL_KEY_PATH}:/etc/agent-marketplace/tls/tls.key:ro
+      # agent 包源（只读）—— install.sh 从独立 dist 包或空种子落位到这里。
+      - ./marketplace/dist:/var/lib/agent-marketplace/dist:ro
+      # 技能仓库（可写）—— console「技能管理」页上传的 skill zip 落这里。
+      - ./marketplace/skills:/var/lib/agent-marketplace/skills:rw
+    restart: always
+    # Healthcheck via openssl s_client — the marketplace-api image is
+    # debian-slim with no wget/curl/python3, but it DOES ship openssl.
+    # s_client does not verify the peer certificate by default, so the
+    # self-signed console cert is fine. /api/v1/health is the only
+    # anonymous endpoint (the router mounts it outside the Basic-Auth
+    # group), so no credentials are needed here.
+    #
+    # This is informational only — nothing depends on it: the backend
+    # treats an unreachable upstream as a soft failure (the sync runner
+    # logs and retries on the next tick), and verify.sh probes
+    # /api/v1/health from the host.
+    healthcheck:
+      test: ["CMD-SHELL", "printf 'GET /api/v1/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' | openssl s_client -connect 127.0.0.1:8443 -quiet 2>/dev/null | grep -m1 'HTTP/1.1 200' >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
 
 volumes:
   pg_data:

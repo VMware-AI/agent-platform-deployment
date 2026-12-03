@@ -41,3 +41,12 @@ quay.io/vmware-ai/grafana:10.4.0
 # requestlog file_ingest worker → request_logs table. Mirrored from
 # docker.io/otel/opentelemetry-collector-contrib:0.110.0.
 quay.io/vmware-ai/opentelemetry-collector-contrib:0.110.0
+
+# ---- Marketplace (agent packages + skills) ----
+# marketplace-api from agent-marketplace-packages: serves the agent package
+# catalog (dist/index.json), the skill zips, and the per-package
+# config/schema.json + example.* contract files. The backend syncs the
+# catalog and proxies skill upload/download through it; agent VMs run
+# `agentpkg login --server <MARKETPLACE_API_BASE_URL>` against it to install
+# their agent packages.
+quay.io/vmware-ai/agent-marketplace-api:latest

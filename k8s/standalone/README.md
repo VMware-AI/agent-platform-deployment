@@ -80,13 +80,45 @@ cd k8s/standalone
 From a release tarball:
 
 ```bash
-tar -xzf agent-platform-images-<ver>.tar.gz          # → ./images/
-tar -xzf agent-platform-k8s-standalone-<ver>.tar.gz  # → ./k8s-standalone/
-cd k8s-standalone
+tar -xzf agent-platform-k8s-standalone-<ver>.tar.gz    # → ./agent-platform-k8s-standalone-<ver>/
+cd agent-platform-k8s-standalone-<ver>
 cp .env.example .env
 $EDITOR .env        # set required secrets + IMAGE_* overrides if any
-./install.sh
+./install.sh         # pulls the images from the registry
 ```
+
+This release ships **no** offline image bundle — `install.sh` pulls every
+image from `quay.io`, so the target host needs registry access. For an
+air-gapped install, export your own bundle and leave it as a **sibling** of
+this dir — see [Offline install](#offline-install) below.
+
+### Offline install
+
+```bash
+# 1. export the images on a host that can reach quay.io.
+#    origin-images-list.txt is the canonical list of what to pull.
+make package-images-amd64      # → dist/agent-platform-images-<ver>-amd64.tar.gz
+make package-images-arm64      # → …-arm64.tar.gz (match the target's arch)
+
+# 2. bring it to the target host and extract it as a SIBLING of the flavor dir
+tar -xzf "agent-platform-images-<ver>-amd64.tar.gz"   # → ./agent-platform-images-<ver>-amd64/
+
+# 3. install — install.sh finds the sibling bundle and does docker load
+cd agent-platform-k8s-standalone-<ver>
+cp .env.example .env
+$EDITOR .env
+./install.sh
+#    or, if the bundle lives elsewhere:
+./install.sh --images=/path/to/images/images.tar.gz
+```
+
+The bundle holds every image the chart references — LiteLLM, the backend,
+the console, postgres, redis, prometheus, grafana, the OTel collector and
+marketplace-api — as one `images/images.tar.gz` plus a `SHA256SUMS`
+sidecar. The authoritative list is
+[`origin-images-list.txt`](../../origin-images-list.txt); for a manual
+export (no Makefile) see the root
+[README's offline section](../../README.md#offline-install-build-your-own-image-bundle).
 
 Direct helm (dev only — bypasses install.sh's preflight / image load / verify):
 

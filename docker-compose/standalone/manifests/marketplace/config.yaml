@@ -1,0 +1,52 @@
+# marketplace-api (agent-marketplace-packages) 配置。
+#
+# 抄自 agent-marketplace-packages/deploy/config/marketplace-api.example.yaml，
+# 路径改成容器内路径（compose 把宿主的 ./marketplace/ 挂到 /etc/agent-marketplace/，
+# 把 console 的 TLS 证书挂到 /etc/agent-marketplace/tls/）。
+#
+# 密码**不在**这个文件里 —— 它通过 MARKETPLACE_API_PASSWORD 环境变量提供，
+# 使配置文件本身可以安全地加入版本控制。
+#
+# 优先级：CLI flag > 环境变量 > 本文件。compose 里设了一组
+# MARKETPLACE_API_* 环境变量（listen / dist_dir / skills_dir / log_level），
+# 与这里的值一致 —— 运维改行为优先改环境变量，不用动这个文件。
+
+server:
+  # 容器内监听地址。Dockerfile EXPOSE 固定为 8443；宿主机端口映射由
+  # compose 的 ports: 决定（MARKETPLACE_PORT，默认 8443）。
+  listen: "0.0.0.0:8443"
+  # TLS —— 复用 console 的证书（compose 把 ${SSL_CERT_PATH} / ${SSL_KEY_PATH}
+  # 挂到 /etc/agent-marketplace/tls/）。install.sh 生成的自签证书 SAN 包含
+  # EXTERNAL_IP（IP 或 DNS 形式）+ localhost + 127.0.0.1，所以
+  # https://${EXTERNAL_IP}:8443 能对上。
+  #
+  # 自签证书对客户端不受信 —— backend 侧靠 MARKETPLACE_API_INSECURE=true
+  # 跳过校验；智能体 VM 侧的 agentpkg login 用 --skip-cert-verify。
+  # 换成 CA 签证书后，把这两个开关关掉即可，代码路径不变。
+  tls_cert: "/etc/agent-marketplace/tls/tls.crt"
+  tls_key:  "/etc/agent-marketplace/tls/tls.key"
+
+auth:
+  # 保存密码的环境变量名。marketplace-api 只校验密码，不校验用户名
+  # （BasicAuthMiddleware 只比 pass；用户名为空时记作 "marketplace"）。
+  password_env: "MARKETPLACE_API_PASSWORD"
+
+repo:
+  # 容器内 dist/ 目录的路径 —— agent 包源（只读挂载）。
+  dist_dir: "/var/lib/agent-marketplace/dist"
+
+  # skills 存储目录（可写挂载）—— console「技能管理」页上传的 skill zip
+  # 落在这里。必须与 dist_dir 分开：dist 是只读的，skills 要能写。
+  skills_dir: "/var/lib/agent-marketplace/skills"
+
+logging:
+  # 日志级别过滤 —— 比此级别低的日志将被丢弃。
+  # 合法值: debug | info | warn | error
+  level: "info"
+
+  # 日志格式 —— text（默认，人类可读）或 json（结构化，便于日志聚合）。
+  format: "text"
+
+  # 可选：除 stdout 之外额外追加到的日志文件路径。
+  # 留空 = 只写 stdout；容器 / k8s 友好，由日志驱动统一收集。
+  file: ""

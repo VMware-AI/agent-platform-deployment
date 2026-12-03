@@ -1,9 +1,10 @@
 # agent-platform-deployment
 
 Deployment artifacts for the **agent platform** — control-plane backend (Go),
-litellm data-plane gateway, postgres, redis, prometheus, and a static-frontend
-container. The same components are packaged into **four deployment flavors**
-from a single source tree.
+litellm data-plane gateway, postgres, redis, prometheus, a static-frontend
+container, and the marketplace-api agent/skill package registry. The same
+components are packaged into **four deployment flavors** from a single source
+tree.
 
 ## Four deployment flavors
 
@@ -106,11 +107,23 @@ make package-all               # build all 4 per-flavor tarballs
 make package-images-amd64      # build linux/amd64 offline image bundle (from origin-images-list.txt)
 make package-images-arm64      # build linux/arm64 offline image bundle (from origin-images-list.txt)
 make package-images            # build BOTH per-arch offline image bundles
+# Optional — build the marketplace agent-package bundle (~441MB)
+make package-marketplace-dist  # build agent packages + skill zips (from agent-marketplace-packages/dist)
 make clean                     # rm -rf dist/ and /tmp/render
 ```
 
 Each per-flavor tarball is **fully self-contained**: extract → `cp .env.example .env`
 → edit → `./install.sh`.
+
+> 📦 **Marketplace agent packages ship separately.** The agent tarballs +
+> skill zips are ~441MB, so they're a standalone bundle
+> (`agent-platform-marketplace-dist-<v>.tar.gz`) rather than part of the
+> flavor tarball. Extract it as a sibling of the flavor tarball and
+> `install.sh` picks it up; without it the stack still installs, just with an
+> empty agent catalog. Currently only `dc-standalone` consumes it — but the
+> bundle itself is flavor-agnostic, and `install.sh` also finds it at the
+> repo root / in the repo's `dist/` in a source checkout, or wherever
+> `--marketplace-dist=<dir>` points.
 
 > 📦 **This release does NOT ship an offline image bundle.** The default
 > install path pulls images directly from `quay.io/vmware-ai/<image>` at
@@ -119,8 +132,9 @@ Each per-flavor tarball is **fully self-contained**: extract → `cp .env.exampl
 > If you need an offline / air-gapped install, build your own bundle on a
 > host that has `quay.io` access, using the canonical image list as input.
 > Pick the per-arch bundle matching your target host (`amd64` for x86_64,
-> `arm64` for aarch64), extract it as a sibling of the flavor tarball, and
-> pass `--images=<path-to-images.tar.gz>` to `install.sh`. See
+> `arm64` for aarch64), extract it as a sibling of the flavor tarball —
+> `install.sh` auto-loads it — or pass
+> `--images=<path-to-images.tar.gz>` explicitly. See
 > [**Offline install**](#offline-install-build-your-own-image-bundle) below.
 
 ## Install on a target machine
@@ -144,6 +158,7 @@ cp .env.example .env
 - `--images=<path>`           (default: `./<flavor-root>/../agent-platform-images-*/images/images.tar.gz` if a sibling bundle exists; otherwise pulls from the registry)
 - `--skip-image-load`         (skip the image-acquisition step entirely; the registry pull or `docker load` is also skipped)
 - `--namespace=<name>`        (k8s-* only; default `agent-platform`)
+- `--marketplace-dist=<dir>`  (dc-standalone only; the agent-package bundle to seed the catalog from — default: the sibling `../agent-platform-marketplace-dist-*/dist`, or the repo's `dist/` in a source checkout)
 
 For k8s-ha, `PG_HOST`, `REDIS_HOST`, and `INGRESS_HOST` are **required**
 in your `.env` — install.sh validates this before doing anything.
@@ -154,6 +169,18 @@ The canonical image list is [`origin-images-list.txt`](origin-images-list.txt)
 — one `<repo>:<tag>` per line. The list is the single source of truth
 for every image the stack pulls at install time; to upgrade, bump the
 manifest's default image refs and this list together.
+
+| Image | Role |
+|---|---|
+| `quay.io/vmware-ai/litellm:v1.89.4` | LiteLLM data plane |
+| `quay.io/vmware-ai/agent-platform-backend:latest` | backend control plane |
+| `quay.io/vmware-ai/agent-platform-console:latest` | console SPA + nginx |
+| `quay.io/vmware-ai/postgres:16` | postgres |
+| `quay.io/vmware-ai/redis:7` | redis |
+| `quay.io/vmware-ai/prometheus:v3.5.4` | prometheus |
+| `quay.io/vmware-ai/grafana:10.4.0` | grafana |
+| `quay.io/vmware-ai/opentelemetry-collector-contrib:0.110.0` | OTel collector (request-log ingest) |
+| `quay.io/vmware-ai/agent-marketplace-api:latest` | marketplace-api (agent packages + skills) |
 
 **Build a per-arch offline bundle on a host with `quay.io` access:**
 
