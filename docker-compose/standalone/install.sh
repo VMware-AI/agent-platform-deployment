@@ -288,6 +288,39 @@ ensure_default() {
 ensure_default POSTGRES_USER agentplatform_user
 ensure_default POSTGRES_DB     agentplatform
 
+# ---------- console ports ----------
+# The console image serves TWO listeners and the flavor publishes both:
+#
+#   CONSOLE_HTTPS_PORT (default 443) — the HTTPS entry the operator uses.
+#   CONSOLE_HTTP_PORT  (default 80)  — the plain-HTTP entry that 301-redirects
+#                                       to the HTTPS one.
+#
+# CONSOLE_HTTPS_PORT has to be configurable: on Linux, binding 443 as a
+# non-root user needs CAP_NET_BIND_SERVICE, so an appliance install without
+# that capability moves the console to e.g. 8443.
+#
+# Older .env files carry a bare `CONSOLE_PORT=80`. Back then that variable
+# named the plain-HTTP listener's host port and was NEVER honoured (the
+# compose hardcoded both ports), so the value has always meant "80" in
+# practice. Map it onto CONSOLE_HTTP_PORT and keep it working — dropping it
+# silently would move the console's HTTP entry and break the redirect for
+# anyone who had actually changed it.
+normalize_console_ports() {
+  local legacy
+  legacy="$(awk -F= '$1=="CONSOLE_PORT" {sub(/^[^=]*=/, ""); print; exit}' "${ENV_FILE}" 2>/dev/null)"
+  if [[ -n "${legacy// }" ]] && ! grep -qE "^CONSOLE_HTTP_PORT=" "${ENV_FILE}"; then
+    echo ">>> CONSOLE_PORT=${legacy} is the legacy name for the console's plain-HTTP port —"
+    echo "    migrating it to CONSOLE_HTTP_PORT=${legacy} (CONSOLE_HTTPS_PORT now controls the HTTPS entry)"
+    set_env_var "CONSOLE_HTTP_PORT" "${legacy}" "${ENV_FILE}"
+  fi
+}
+normalize_console_ports
+ensure_default CONSOLE_HTTPS_PORT 443
+ensure_default CONSOLE_HTTP_PORT  80
+# Re-source so the (possibly just-written) values are in scope for the
+# ALLOWED_ORIGINS computation further down.
+set -a; . "${ENV_FILE}"; set +a
+
 # ---------- TLS cert (frontend HTTPS) ----------
 # The console image handles TLS termination + 80→443 redirect internally; this
 # deployment always runs with SSL on (hardcoded in compose). install.sh only
@@ -373,12 +406,19 @@ ensure_tls_cert
 
 # ---------- ALLOWED_ORIGINS auto-fill ----------
 # The backend rejects /query from any Origin not in ALLOWED_ORIGINS (CSRF).
-# install.sh auto-appends https://${EXTERNAL_IP} if missing, so the operator
-# never hits a silent CORS failure on first browser access. The console
-# image always serves HTTPS in this flavor, on the default 443 port (browsers
-# strip the default port from Origin, so we don't include it).
+# install.sh auto-appends the console's origin if missing, so the operator
+# never hits a silent CORS failure on first browser access.
+#
+# The console image always serves HTTPS in this flavor. A browser's Origin
+# header carries the port ONLY when it isn't the scheme's default — so the
+# origin is `https://<ip>` for the default 443 and `https://<ip>:<port>` for
+# a moved console. Getting this wrong makes every GraphQL call fail with a
+# CORS error while the SPA itself loads fine, which is a confusing symptom.
 ensure_allowed_origins() {
   local origin="https://${EXTERNAL_IP}"
+  if [[ "${CONSOLE_HTTPS_PORT:-443}" != "443" ]]; then
+    origin="https://${EXTERNAL_IP}:${CONSOLE_HTTPS_PORT}"
+  fi
   local current
   current="$(awk -F= '$1=="ALLOWED_ORIGINS" {sub(/^[^=]*=/, ""); print; exit}' "${ENV_FILE}" 2>/dev/null)"
   if [[ -z "${current// }" ]]; then
@@ -592,14 +632,30 @@ chmod 755 "${MARKETPLACE_DIR}/backend-data" "${MARKETPLACE_DIR}/backend-data/log
 # chmod 644 below — the prometheus container runs as UID 65534 / nobody).
 PROM_TEMPLATE="${SCRIPT_DIR}/manifests/prometheus.yml.tmpl"
 PROM_OUT="${SCRIPT_DIR}/manifests/prometheus.yml"
+PROM_CHANGED=0
 if [[ -f "${PROM_TEMPLATE}" ]]; then
   if [[ -z "${LITELLM_MASTER_KEY:-}" ]]; then
     echo "ERROR: LITELLM_MASTER_KEY is empty — cannot render prometheus.yml." >&2
     echo "       (ensure_secret should have generated one above; if not, set it in .env)" >&2
     exit 1
   fi
-  sed "s|<LITELLM_API_KEY>|${LITELLM_MASTER_KEY}|g" "${PROM_TEMPLATE}" > "${PROM_OUT}"
-  echo ">>> rendered prometheus.yml.tmpl → manifests/prometheus.yml (LITELLM_API_KEY substituted)"
+  # Render to a temp file and compare, so an unchanged render doesn't cause a
+  # needless prometheus reload.
+  prom_tmp="$(mktemp "${SCRIPT_DIR}/manifests/.prometheus.yml.XXXXXX")"
+  chmod 644 "${prom_tmp}"
+  sed "s|<LITELLM_API_KEY>|${LITELLM_MASTER_KEY}|g" "${PROM_TEMPLATE}" > "${prom_tmp}"
+  if [[ -f "${PROM_OUT}" ]] && cmp -s "${prom_tmp}" "${PROM_OUT}"; then
+    rm -f "${prom_tmp}"
+    echo ">>> prometheus.yml unchanged — leaving the running configuration alone"
+  else
+    # Write IN PLACE (truncate + rewrite, keeping the inode). The container
+    # bind-mounts this exact file; replacing it (mv / a new inode) would leave
+    # the container bound to the old file and it would never see the new one.
+    cat "${prom_tmp}" > "${PROM_OUT}"
+    rm -f "${prom_tmp}"
+    PROM_CHANGED=1
+    echo ">>> rendered prometheus.yml.tmpl → manifests/prometheus.yml (LITELLM_API_KEY substituted)"
+  fi
 else
   echo "ERROR: ${PROM_TEMPLATE} not found" >&2
   echo "       (Makefile should package prometheus.yml.tmpl alongside the tarball)" >&2
@@ -801,6 +857,23 @@ reconcile_postgres_identity
 echo ">>> starting stack (docker compose up -d)"
 compose up -d
 
+# ---------- tell prometheus to pick up its new config ----------
+# Prometheus reloads its configuration on SIGHUP. It also watches the file
+# with fsnotify and reloads on change — but inotify does NOT reliably
+# propagate through a bind mount (macOS/OrbStack, Docker Desktop's file
+# sharing, some network filesystems), and then the running prometheus keeps
+# the OLD bearer token while litellm has already moved to the new one. The
+# symptom is a silent one: prometheus reports the litellm target DOWN with
+# "401 Unauthorized" while litellm itself is perfectly healthy.
+#
+# Signal it explicitly rather than trusting the watcher.
+if [[ "${PROM_CHANGED}" -eq 1 ]]; then
+  if compose ps -q litellm-prometheus 2>/dev/null | grep -q .; then
+    echo ">>> reloading prometheus (config changed)"
+    compose kill -s HUP litellm-prometheus >/dev/null 2>&1 || true
+  fi
+fi
+
 # ---------- wait for the backend ----------
 # The backend runs its ent migrations on first boot, so on a fresh volume it
 # needs ~30-60s before it serves traffic. verify.sh probes that endpoint, and
@@ -840,7 +913,8 @@ fi
 
 # ---------- banner ----------
 BACKEND_PORT_VAL="${BACKEND_PORT:-8080}"
-CONSOLE_PORT_VAL="${CONSOLE_PORT:-80}"
+CONSOLE_HTTPS_PORT_VAL="${CONSOLE_HTTPS_PORT:-443}"
+CONSOLE_HTTP_PORT_VAL="${CONSOLE_HTTP_PORT:-80}"
 EXTERNAL_IP_VAL="${EXTERNAL_IP:-0.0.0.0}"
 
 # If EXTERNAL_IP is 0.0.0.0 we can't tell which one the operator will use;
@@ -855,14 +929,24 @@ else
   BANNER_IP="${EXTERNAL_IP_VAL}"
 fi
 
+# A browser's Origin omits the port when it's the scheme default, and so
+# should the URL we print — https://1.2.3.4/ and https://1.2.3.4:443/ are
+# the same origin, but only the first form matches what the browser sends.
+if [[ "${CONSOLE_HTTPS_PORT_VAL}" == "443" ]]; then
+  CONSOLE_URL="https://${BANNER_IP}/"
+else
+  CONSOLE_URL="https://${BANNER_IP}:${CONSOLE_HTTPS_PORT_VAL}/"
+fi
+
 cat <<EOF
 
 ────────────────────────────────────────────────────────────
  agent-platform stack is up
 
-   Console (UI — externally exposed):  http://${BANNER_IP}:${CONSOLE_PORT_VAL}/
+   Console (UI — externally exposed):  ${CONSOLE_URL}
      (open in your browser; nginx proxies /query to the backend in-network)
      bind IP:    ${BIND_IP:-0.0.0.0}  (override via BIND_IP in .env; on macOS keep 0.0.0.0)
+     http entry: http://${BANNER_IP}:${CONSOLE_HTTP_PORT_VAL}/  (301 → the https URL above)
 
    Backend (control plane — loopback only):  http://localhost:${BACKEND_PORT_VAL}/
      GraphQL:                 http://localhost:${BACKEND_PORT_VAL}/query
@@ -894,10 +978,10 @@ cat <<EOF
    IMPORTANT: ALLOWED_ORIGINS in .env must include the URL you use to reach
               the console above — otherwise the backend will reject /query
               requests with a CORS error. Set it to:
-              ALLOWED_ORIGINS=http://${BANNER_IP}:${CONSOLE_PORT_VAL},http://localhost:${CONSOLE_PORT_VAL}
+              ALLOWED_ORIGINS=${CONSOLE_URL}
 
  Console access — open in your browser:
-   URL:               https://${BANNER_IP}:${CONSOLE_PORT_VAL}/
+   URL:               ${CONSOLE_URL}
    Username:          admin@platform.local
    Password:          ${ADMIN_BOOTSTRAP_PASSWORD}
    (self-signed cert → browser will warn on first visit; click through,

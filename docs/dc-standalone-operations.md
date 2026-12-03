@@ -77,9 +77,13 @@ $EDITOR .env
 9. **Render `prometheus.yml.tmpl` → `prometheus.yml`** in `manifests/` —
    substitutes the same `LITELLM_MASTER_KEY` into Bearer credentials so
    prometheus can scrape litellm's `/metrics`. Re-renders every install so
-   rotated keys are picked up automatically. Rendered file is gitignored
-   + mode 644 (world-readable so the prometheus container's `nobody` user
-   can read it).
+   rotated keys are picked up automatically, and signals the running
+   prometheus (`SIGHUP`) when the file actually changed — its own fsnotify
+   watch does not always fire through a bind mount, and a stale bearer
+   token leaves the litellm target DOWN with 401. The file is written in
+   place (same inode) because the container bind-mounts that exact file.
+   Rendered file is gitignored + mode 644 (world-readable so the prometheus
+   container's `nobody` user can read it).
 10. `docker compose -f manifests/docker-compose.yml --env-file .env
     -p agent-platform up -d`. Compose uses only `./...` bind-mount paths
     relative to its own dir; no per-flavor env vars to wire up.
@@ -118,7 +122,8 @@ By default the stack binds services to two distinct interfaces:
 
 | Service | Host bind | Container port | Notes |
 |---|---|---|---|
-| console | `${BIND_IP:-0.0.0.0}:${CONSOLE_PORT}` → EXTERNAL_IP-aware | 443 (HTTPS) | The console image always serves HTTPS; CONSOLE_PORT defaults to 443. |
+| console | `${BIND_IP:-0.0.0.0}:${CONSOLE_HTTPS_PORT:-443}` → EXTERNAL_IP-aware | 443 (HTTPS) | The console image always serves HTTPS; this is the URL you open. |
+| console | `${BIND_IP:-0.0.0.0}:${CONSOLE_HTTP_PORT:-80}` → EXTERNAL_IP-aware | 80 (HTTP) | Plain-HTTP entry that 301-redirects to the HTTPS one. |
 | backend | `127.0.0.1:${BACKEND_PORT:-8080}` | 8080 | Loopback only — proxied through the console. |
 | litellm | `127.0.0.1:4000` | 4000 | Loopback only — same as backend. |
 | prometheus | `${BIND_IP:-0.0.0.0}:9090` | 9090 | Exposed for ad-hoc inspection of the scrape state. |
@@ -132,24 +137,34 @@ Decide the listen interface with these knobs:
    ```bash
    EXTERNAL_IP=192.168.1.42   # only this NIC serves the UI
    ```
-2. **`CONSOLE_PORT`** — host port mapped to console :443 (HTTPS).
-   Default 443. To avoid root on Linux, set:
+2. **`CONSOLE_HTTPS_PORT`** — host port mapped to console :443 (HTTPS).
+   Default 443. To avoid root on Linux (binding <1024 needs
+   `CAP_NET_BIND_SERVICE`), set:
    ```bash
-   CONSOLE_PORT=8443
+   CONSOLE_HTTPS_PORT=8443
    ```
-   Then visit `https://<EXTERNAL_IP>:8443/` (not `:443`).
+   Then visit `https://<EXTERNAL_IP>:8443/` (not `:443`). The console's
+   plain-HTTP entry follows it — the redirect target is the *public* HTTPS
+   port, so `http://<EXTERNAL_IP>/` lands on `:8443` too.
+   `CONSOLE_HTTP_PORT` (default 80) moves the plain-HTTP entry independently;
+   leave it alone unless 80 is taken.
+   > Older `.env` files carry a bare `CONSOLE_PORT=80`. It used to name the
+   > plain-HTTP port and was never honoured (the compose hardcoded both
+   > ports), so `install.sh` migrates it to `CONSOLE_HTTP_PORT` and says so.
 3. **`BIND_IP`** — overrides the listen-side interface independently
    of `EXTERNAL_IP`. Defaults to `0.0.0.0`. Set this if you want the
    console/grafana/prometheus to bind only on a specific NIC even when
    `EXTERNAL_IP` is on a different one (e.g. dual-homed servers).
 4. **`ALLOWED_ORIGINS`** is auto-managed by `install.sh` — set to
-   `https://${EXTERNAL_IP}` if empty; appended if non-empty but missing
+   `https://${EXTERNAL_IP}` if empty (or `https://${EXTERNAL_IP}:<port>` when
+   the console isn't on 443 — a browser's `Origin` header carries the port
+   only when it isn't the scheme default); appended if non-empty but missing
    that URL. You usually don't need to touch it.
 
 **First login** — after a successful install, the `install.sh` banner prints
 the console URL and bootstrap credentials:
 
-- URL: `https://${EXTERNAL_IP}:${CONSOLE_PORT:-443}/`
+- URL: `https://${EXTERNAL_IP}[:${CONSOLE_HTTPS_PORT:-443}]/`
 - Username: `admin@platform.local`
 - Password: `${ADMIN_BOOTSTRAP_PASSWORD}` — auto-generated on first run if
   you didn't set one in `.env`. Read the current value with
@@ -213,17 +228,20 @@ PG_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{e
 docker exec postgres sh -c \
   'PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$1" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select 1"' \
   sh "${PG_IP}"
-curl -fsS "https://${PROM_HOST}:${CONSOLE_PORT:-443}/"                # console SPA
+# console SPA — HTTPS with the self-signed cert → -k. The port is the HOST
+# port (CONSOLE_HTTPS_PORT), the container always listens on 443.
+curl -fsSk "https://${PROM_HOST}:${CONSOLE_HTTPS_PORT:-443}/"
 # In-network reach for the console (catches Mac/OrbStack quirks where the
 # host-side EXTERNAL_IP bind may be unreachable even when the container is up).
-docker exec grafana wget -qO- --timeout=3 \
-  "http://console:${CONSOLE_PORT:-443}/"
+# Container-internal port 443; curl -k -L because the cert is self-signed.
+docker exec grafana curl -ksS -L -o /dev/null -w '%{http_code}' \
+  "https://console:443/"
 curl -fsS "http://${PROM_HOST}:3000/api/health"                       # grafana
 # marketplace-api — /api/v1/health is the only anonymous endpoint. Self-signed
 # cert (it reuses the console's) → -k.
 curl -fsSk "https://${PROM_HOST}:${MARKETPLACE_PORT:-8443}/api/v1/health"
 
-# End-to-end GraphQL (browser → console → backend) — only after CONSOLE_PORT works
+# End-to-end GraphQL (browser → console → backend) — only after the console is up
 curl -fsS -X POST "http://localhost:${BACKEND_PORT:-8080}/query" \
   -H 'Content-Type: application/json' \
   -d '{"query":"{ __typename }"}'
@@ -354,12 +372,12 @@ sidecar doesn't match. Check `docker compose logs marketplace-api` for the
 | Knob | What it controls | Reload scope |
 |---|---|---|
 | `EXTERNAL_IP`, `BIND_IP` | Bind interface for console/grafana/prometheus | `docker compose up -d` (recreates containers with new port mappings) |
-| `CONSOLE_PORT` | Host port mapped to console :443 (HTTPS) | `docker compose up -d` |
+| `CONSOLE_HTTPS_PORT`, `CONSOLE_HTTP_PORT` | Host ports mapped to console :443 (HTTPS) / :80 (HTTP redirect) | `docker compose up -d` |
 | `BACKEND_PORT` | Host port mapped to backend :8080 (loopback) | `docker compose up -d` |
 | `ALLOWED_ORIGINS` | Backend CORS allowlist | `docker compose restart backend` |
 | `ADMIN_BOOTSTRAP_PASSWORD` | Admin login | `docker compose restart backend` |
 | `LITELLM_RECONCILE_*`, `POOL_SYNC_*`, `DB_MAX_*`, `SECRETS_AUDIT_ENABLED`, `SECRETS_ROTATION_INTERVAL_SECONDS` | Backend runtime tuning | `docker compose restart backend` |
-| `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY` | litellm admin API | `docker compose restart litellm` (and re-run any cached config that referenced the old key) |
+| `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY` | litellm admin API | **re-run `./install.sh up`** — it re-renders `prometheus.yml` with the new key and signals prometheus to reload (a plain `docker compose restart litellm` leaves prometheus scraping with the old bearer → the litellm target goes DOWN with 401) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | DB identity | **Not live-updatable** — re-run `./install.sh up`, which aligns the live database to `.env` (no data loss) |
 | `IMAGE_REGISTRY` | Mirror all images to a private registry | `docker compose pull && docker compose up -d` |
 | `LITELLM_IMAGE` / `BACKEND_IMAGE` / `CONSOLE_IMAGE` / `POSTGRES_IMAGE` / `REDIS_IMAGE` / `PROMETHEUS_IMAGE` / `GRAFANA_IMAGE` | Per-service image tag | `docker compose pull && docker compose up -d` |

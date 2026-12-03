@@ -5,6 +5,26 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
+# Load .env so the probes hit the same ports and addresses the install used.
+# install.sh exports it already (it runs with `set -a`), but verify.sh is also
+# documented as a standalone smoke test — without this the port knobs would
+# silently fall back to their defaults and probe the wrong ports.
+#
+# Precedence matches docker compose: the shell environment wins over .env, so
+# `EXTERNAL_IP=10.0.0.5 ./verify.sh` still overrides the installed value.
+if [[ -f "${SCRIPT_DIR}/.env" ]]; then
+  while IFS= read -r _env_line; do
+    case "${_env_line}" in
+      ''|'#'*) continue ;;
+    esac
+    _env_key="${_env_line%%=*}"
+    [[ "${_env_key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    [[ -z "${!_env_key+x}" ]] || continue
+    export "${_env_line}"
+  done < "${SCRIPT_DIR}/.env"
+  unset _env_line _env_key
+fi
+
 fail=0
 note() { echo "    $*" >&2; }
 
@@ -144,15 +164,22 @@ if [[ "${pg_running}" == "true" ]]; then
   fi
 fi
 # Console + grafana are bound to EXTERNAL_IP (not loopback) when set.
-check_http "http://${PROM_HOST}:${CONSOLE_PORT:-80}/"    "console reachable (EXTERNAL_IP)"
+# The console always serves HTTPS in this flavor, on CONSOLE_HTTPS_PORT
+# (container-internal 443). It uses the self-signed cert → skip verification.
+check_http "https://${PROM_HOST}:${CONSOLE_HTTPS_PORT:-443}/"  "console reachable (EXTERNAL_IP)" 1
 # Also test console from inside the docker network (avoids Mac/OrbStack
 # quirks where a specific EXTERNAL_IP bind may not be reachable from host
 # even when the container is up). The console is HTTPS-only (SSL_REDIRECT
 # forces http→https on :80), so the in-network probe must follow the
 # redirect AND skip cert verification (self-signed cert). Use curl -k -L
 # instead of wget (busybox wget has no insecure flag).
+#
+# The in-network URL uses the CONTAINER-internal port (443) — CONSOLE_HTTPS_PORT
+# is a host port and means nothing inside the docker network. Skip the
+# plain-HTTP :80 entry point here: its 301 target is the *public* HTTPS port,
+# which an in-network client cannot resolve.
 if docker exec grafana curl -ksS -L -o /dev/null -w '%{http_code}' \
-     --max-time 5 "http://console:${CONSOLE_PORT:-80}/" 2>/dev/null | grep -q '^200$'; then
+     --max-time 5 "https://console:443/" 2>/dev/null | grep -q '^200$'; then
   echo "  ✓ console reachable in docker network"
 else
   echo "  ✗ console NOT reachable in docker network"

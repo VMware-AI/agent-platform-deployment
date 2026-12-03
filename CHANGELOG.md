@@ -47,6 +47,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     no extra nginx location is needed. The backend's *outbound* calls to
     marketplace-api keep marketplace-api's own `/api/v1/...` shape; only the
     browser-facing side moved.
+  - The observability CSV exports (`/v1/observability/request-logs/export`,
+    `/v1/observability/audit-logs/export`) moved to `/v1/` as well. They
+    were unreachable from the console since they were introduced — the
+    console called them under `/api/`, which the production nginx template
+    has no `location` for, so they fell through to the SPA fallback and
+    downloaded an HTML page named `export` with a 200. **Both need the
+    rebuilt backend + console images** (`/v1/...`); the published
+    `latest`/`v0.2.0` tags still carry the old `/api/` paths.
 
 ### Fixed
 - **A fresh install could never bring the backend up.**
@@ -168,6 +176,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scrape to land (bounded at 60s). The same rewrite also stops a
   not-yet-listening prometheus from tripping `set -o pipefail` and killing
   the script outright instead of reporting a failed check.
+- **Rotating `LITELLM_MASTER_KEY` could leave prometheus scraping with the
+  old bearer token.** `install.sh` re-renders `manifests/prometheus.yml`
+  with the current key, but nothing ever told the running prometheus to
+  pick it up — it was left to prometheus's own fsnotify watch on the
+  bind-mounted file. That watch does not always fire: inotify does not
+  reliably propagate through a bind mount (macOS/OrbStack, Docker
+  Desktop's file sharing, some network filesystems), and then prometheus
+  keeps the OLD key while litellm has already moved to the new one. The
+  symptom is silent and misleading — prometheus reports the litellm
+  target DOWN with `401 Unauthorized` while litellm itself is healthy, and
+  `verify.sh` fails with "prometheus has only 1 active up-target".
+  `install.sh` now renders to a temp file, compares, and signals the
+  container (`SIGHUP`) when the config actually changed. The rendered file
+  is also written **in place** (same inode): the container bind-mounts
+  that exact file, so replacing it (a new inode) would leave the container
+  bound to the old one.
+- **`CONSOLE_PORT` was a phantom knob — the console's published ports were
+  hardcoded.** The flavor's README and both operations manuals told operators
+  to set `CONSOLE_PORT=8443` when the host can't bind 443 without
+  `CAP_NET_BIND_SERVICE`, but the compose hardcoded `:443:443` and `:80:80`
+  and ignored the variable entirely. The failure mode was nasty: setting it
+  to a busy port (or to the marketplace's 8443) changed nothing on the
+  console, while `install.sh`'s banner printed the *wrong* URL and
+  `verify.sh` probed the wrong port and reported "console NOT reachable"
+  against a console that was serving perfectly well.
+  - The console's two listeners now have their own knobs:
+    `CONSOLE_HTTPS_PORT` (default 443 — the URL the operator opens) and
+    `CONSOLE_HTTP_PORT` (default 80 — the plain-HTTP entry that redirects).
+    The container always listens on 443/80.
+  - A legacy `CONSOLE_PORT=80` in an existing `.env` is migrated to
+    `CONSOLE_HTTP_PORT` with a printed notice. The old name meant the
+    plain-HTTP port and was never honoured, so the value has always meant
+    "80" in practice.
+  - `ALLOWED_ORIGINS` now follows the console's real origin. A browser's
+    `Origin` header carries the port only when it isn't the scheme default,
+    so the allowlist entry is `https://<ip>` on 443 and
+    `https://<ip>:<port>` otherwise — without this, moving the console
+    broke every GraphQL call with a CORS error while the SPA itself still
+    loaded.
+  - The console image gained `SSL_PUBLIC_PORT` (default 443): its
+    plain-HTTP entry redirected to `https://$host/...`, and `$host` carries
+    no port, so once the HTTPS entry moved the redirect bounced the browser
+    at a dead :443. It now redirects to the published HTTPS port.
+  - `verify.sh` probes the console's real HTTPS URL (it used to probe the
+    plain-HTTP entry, where a 301 counted as success and the SPA was never
+    actually checked) and loads `.env` itself so the probes use the
+    installed ports when it is run standalone.
 
 ### Changed
 - **`normalize_legacy_image_vars` now covers `MARKETPLACE_IMAGE`** — the

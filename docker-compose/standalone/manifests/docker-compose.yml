@@ -279,11 +279,24 @@ services:
       backend:
         condition: service_started
     ports:
-      # 443 = HTTPS entry (TLS terminated by the console image; SSL_ENABLE=true).
-      #  80 = plain-HTTP listener that 301-redirects to 443 (SSL_REDIRECT=true).
-      # Both ports hardcoded — this flavor always serves HTTPS in prod.
-      - "${BIND_IP:-0.0.0.0}:443:443"
-      - "${BIND_IP:-0.0.0.0}:80:80"
+      # Two listeners in the console image:
+      #   :443 = HTTPS entry (TLS terminated by the console image; SSL_ENABLE=true)
+      #   :80  = plain-HTTP listener that 301-redirects to :443 (SSL_REDIRECT=true)
+      #
+      # CONSOLE_HTTPS_PORT is the HOST port for the HTTPS entry; the container
+      # always listens on 443. It has to be configurable: on Linux, binding 443
+      # as a non-root user needs CAP_NET_BIND_SERVICE, so an appliance install
+      # without that capability moves the console to e.g. 8443.
+      #
+      # CONSOLE_HTTP_PORT is the HOST port for the plain-HTTP redirect entry
+      # (container :80).
+      #
+      # The redirect target follows CONSOLE_HTTPS_PORT via SSL_PUBLIC_PORT (the
+      # console image renders `return 301 https://$host:<SSL_PUBLIC_PORT>...`;
+      # `$host` alone carries no port and would bounce the browser at a dead
+      # :443 once the HTTPS entry has moved).
+      - "${BIND_IP:-0.0.0.0}:${CONSOLE_HTTPS_PORT:-443}:443"
+      - "${BIND_IP:-0.0.0.0}:${CONSOLE_HTTP_PORT:-80}:80"
     environment:
       # In-network backend URL — service name, NOT 127.0.0.1 (which would
       # resolve to the console container's own loopback and 502 /query).
@@ -295,6 +308,10 @@ services:
       # each into the canonical container path.
       SSL_ENABLE: "true"
       SSL_REDIRECT: "true"
+      # The port the HTTPS listener is PUBLISHED on — the redirect target.
+      # Must track CONSOLE_HTTPS_PORT or the plain-HTTP entry point bounces
+      # the browser at a port nothing is listening on.
+      SSL_PUBLIC_PORT: "${CONSOLE_HTTPS_PORT:-443}"
       SSL_CERT_PATH: /etc/nginx/certs/tls.crt
       SSL_KEY_PATH:  /etc/nginx/certs/tls.key
     volumes:

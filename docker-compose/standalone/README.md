@@ -4,7 +4,7 @@ The `dc-standalone` flavor brings up **the whole stack on one host**:
 
 | Component | Image | Host port | In-network |
 |---|---|---|---|
-| **agent-platform-console** (UI) | `quay.io/vmware-ai/agent-platform-console:latest` | `${CONSOLE_PORT:-443}` (HTTPS) + `:80` (HTTP→HTTPS redirect) | `console:443` |
+| **agent-platform-console** (UI) | `quay.io/vmware-ai/agent-platform-console:latest` | `${CONSOLE_HTTPS_PORT:-443}` (HTTPS) + `${CONSOLE_HTTP_PORT:-80}` (HTTP→HTTPS redirect) | `console:443` |
 | **agent-platform-backend** (control plane) | `quay.io/vmware-ai/agent-platform-backend:latest` | `${BACKEND_PORT:-8080}` | `backend:8080` |
 | LiteLLM (data plane) | `quay.io/vmware-ai/litellm:v1.89.4` | `4000` | `litellm:4000` |
 | Postgres (shared) | `quay.io/vmware-ai/postgres:16` | `5433` | `postgres:5432` |
@@ -88,7 +88,7 @@ First run:
   want a different label.
 
 After it boots:
-- **Console (UI, externally accessible)**: `https://<EXTERNAL_IP}:${CONSOLE_PORT:-443}/`
+- **Console (UI, externally accessible)**: `https://<EXTERNAL_IP>[:${CONSOLE_HTTPS_PORT:-443}]/`
   — open in any browser that can reach the host
 - Backend GraphQL: `http://localhost:${BACKEND_PORT:-8080}/query` (loopback only)
 - Backend Playground: `http://localhost:${BACKEND_PORT:-8080}/` (loopback only)
@@ -259,7 +259,7 @@ cp .env.example .env
 docker compose up -d
 curl -s http://localhost:4000/health/liveliness                       # → "I'm alive!"
 curl -s http://localhost:${BACKEND_PORT:-8080}/                          # → backend playground
-curl -sk https://localhost:${CONSOLE_PORT:-443}/                         # → console SPA
+curl -sk https://localhost:${CONSOLE_HTTPS_PORT:-443}/                         # → console SPA
 ```
 
 ## TLS / HTTPS
@@ -305,15 +305,19 @@ of `SSL_CERT_PATH` / `SSL_KEY_PATH` is missing.)
 left). To renew a self-signed cert, `rm ./certs/tls.*` and re-run
 `./install.sh up` — note browsers will re-prompt to accept the new cert.
 
-**Firewall**: make sure host ports **443** and **80** are open for browser /
-monitoring access. Port 443 is the only HTTPS entry; 80 only serves the redirect.
+**Firewall**: make sure host ports **${CONSOLE_HTTPS_PORT}** (443) and
+**${CONSOLE_HTTP_PORT}** (80) are open for browser / monitoring access. The
+HTTPS port is the only HTTPS entry; 80 only serves the redirect.
 Also open **${MARKETPLACE_PORT}** (8443) to the agent VM network — the VMs
 pull their agent packages from it.
 
-**Ports 443 / 80 hardcoded**: unlike `BACKEND_PORT` and `CONSOLE_PORT`, these
-are not env vars — they are part of the public HTTPS contract. If 443 is taken
-on your host, edit the two `ports:` lines under the `console:` service in
-`docker-compose.yml`.
+**Console ports are env vars**: `CONSOLE_HTTPS_PORT` (default 443) and
+`CONSOLE_HTTP_PORT` (default 80) are the host ports for the console's two
+listeners. The container always listens on 443/80. If 443 is taken on your
+host — or you're not root and can't bind below 1024 — set
+`CONSOLE_HTTPS_PORT=8443` in `.env`; the console's plain-HTTP entry then
+redirects to that port too, and `install.sh` adds the matching origin to
+`ALLOWED_ORIGINS`.
 
 ## Notes
 
@@ -324,10 +328,13 @@ on your host, edit the two `ports:` lines under the `console:` service in
 - Single local instance needs no redis (redis only syncs rate-limit state
   across replicas) — kept on for parity with multi-node flavors.
 - **Console port**: the console image exposes nginx on `:443` (HTTPS) and
-  `:80` (HTTP→HTTPS redirect). We map `${CONSOLE_PORT:-443}` to `:443` on
-  the host. On Linux/macOS, ports below 1024 require root or
-  `CAP_NET_BIND_SERVICE`; if you can't bind 443, set `CONSOLE_PORT=8443`
-  in `.env` and visit `https://localhost:8443/` instead.
+  `:80` (HTTP→HTTPS redirect). We map `${CONSOLE_HTTPS_PORT:-443}` to `:443`
+  and `${CONSOLE_HTTP_PORT:-80}` to `:80` on the host. On Linux/macOS, ports
+  below 1024 require root or `CAP_NET_BIND_SERVICE`; if you can't bind 443,
+  set `CONSOLE_HTTPS_PORT=8443` in `.env` and visit `https://localhost:8443/`
+  instead. (An older `.env` may carry `CONSOLE_PORT=80` — that name used to
+  mean the plain-HTTP port and was never honoured; `install.sh` migrates it
+  to `CONSOLE_HTTP_PORT` and says so.)
 - **Backend env vars** (`LITELLM_RECONCILE_*`, `POOL_SYNC_*`, `DB_MAX_*`,
   `SECRETS_*`, etc.) are forwarded verbatim from `.env` if set; otherwise the
   binary's own defaults apply. See `.env.example` for the full list, and

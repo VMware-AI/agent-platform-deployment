@@ -68,8 +68,11 @@ $EDITOR .env
 9. **渲染 `prometheus.yml.tmpl` → `prometheus.yml`** 到 `manifests/`
    —— 把 `LITELLM_MASTER_KEY` 代入 Bearer 凭据，使 prometheus 能抓
    litellm 的 `/metrics`。每次 install 都重新渲染，密钥轮换后自动
-   生效。渲染产物已 gitignore，宿主权限 644（world-readable，因为
-   prometheus 容器以 `nobody` 用户运行）。
+   生效；文件内容变了还会给 prometheus 发 `SIGHUP` 让它重载 ——
+   它自己的 fsnotify 监听在 bind mount 上不一定触发，bearer 没换过来
+   的话 litellm 那个 target 会 401 变 DOWN。渲染是**原地写**（同一个
+   inode），因为容器 bind-mount 挂的就是这个文件。渲染产物已 gitignore，
+   宿主权限 644（world-readable，因为 prometheus 容器以 `nobody` 用户运行）。
 10. `docker compose -f manifests/docker-compose.yml --env-file .env
     -p agent-platform up -d`。compose 里所有 bind-mount 路径都是相对
     它自己目录的 `./...`，无需在 `.env` 里塞任何 layout 相关的变量。
@@ -106,7 +109,8 @@ cd agent_platform-deployment/docker-compose/standalone
 
 | 服务 | 主机绑定 | 容器内端口 | 备注 |
 |---|---|---|---|
-| console | `${BIND_IP:-0.0.0.0}:${CONSOLE_PORT}` → EXTERNAL_IP 侧 | 443 (HTTPS) | console 强制 HTTPS；CONSOLE_PORT 默认 443 |
+| console | `${BIND_IP:-0.0.0.0}:${CONSOLE_HTTPS_PORT:-443}` → EXTERNAL_IP 侧 | 443 (HTTPS) | console 强制 HTTPS；这就是浏览器要打开的地址 |
+| console | `${BIND_IP:-0.0.0.0}:${CONSOLE_HTTP_PORT:-80}` → EXTERNAL_IP 侧 | 80 (HTTP) | 明文入口，301 跳到上面的 HTTPS 入口 |
 | backend | `127.0.0.1:${BACKEND_PORT:-8080}` | 8080 | 仅回环 —— 由 console 反代 |
 | litellm | `127.0.0.1:4000` | 4000 | 仅回环 —— 同 backend |
 | prometheus | `${BIND_IP:-0.0.0.0}:9090` | 9090 | 暴露出来便于临时查看抓取状态 |
@@ -118,25 +122,33 @@ cd agent_platform-deployment/docker-compose/standalone
    ```bash
    EXTERNAL_IP=192.168.1.42   # 只在这张网卡上对外服务 UI
    ```
-2. **`CONSOLE_PORT`** —— 映射到 console :443（HTTPS）的主机端口，
+2. **`CONSOLE_HTTPS_PORT`** —— 映射到 console :443（HTTPS）的主机端口，
    默认 443。Linux 上 1024 以下端口需要 root 或
    `CAP_NET_BIND_SERVICE`，可改：
    ```bash
-   CONSOLE_PORT=8443
+   CONSOLE_HTTPS_PORT=8443
    ```
-   然后访问 `https://<EXTERNAL_IP>:8443/`（不是 `:443`）。
+   然后访问 `https://<EXTERNAL_IP>:8443/`（不是 `:443`）。console 的
+   明文入口会跟着一起跳 —— 跳转目标是**对外**的 HTTPS 端口，所以
+   `http://<EXTERNAL_IP>/` 也会落到 `:8443`。
+   `CONSOLE_HTTP_PORT`（默认 80）单独控制明文入口的主机端口，80 没被
+   占用就不用管。
+   > 老的 `.env` 里有一个 `CONSOLE_PORT=80`。它当年指的是明文入口的
+   > 端口，而且**从来没生效过**（compose 里两个端口都是写死的），所以
+   > `install.sh` 会把它迁移到 `CONSOLE_HTTP_PORT` 并打印提示。
 3. **`BIND_IP`** —— 独立于 `EXTERNAL_IP` 控制监听网卡。
    默认 `0.0.0.0`。需要让 console/grafana/prometheus **只**绑特定
    NIC 时设置（例如双网卡服务器、`EXTERNAL_IP` 和实际监听 NIC 是
    不同网段）。
 4. **`ALLOWED_ORIGINS`** 由 `install.sh` 自动管理 —— 空值设为
-   `https://${EXTERNAL_IP}`；非空但缺这个 URL 就追加。通常不需要
-   手动改。
+   `https://${EXTERNAL_IP}`（console 不在 443 上时是
+   `https://${EXTERNAL_IP}:<端口>`：浏览器的 Origin 头只在非默认端口
+   时才带端口）；非空但缺这个 URL 就追加。通常不需要手动改。
 
 **首次登录** —— 安装成功后，`install.sh` 末尾 banner 会打印 console
 URL 和初始登录凭据：
 
-- URL：`https://${EXTERNAL_IP}:${CONSOLE_PORT:-443}/`
+- URL：`https://${EXTERNAL_IP}[:${CONSOLE_HTTPS_PORT:-443}]/`
 - 用户名：`admin@platform.local`
 - 密码：`${ADMIN_BOOTSTRAP_PASSWORD}` —— 首次运行时若 `.env` 没设
   就自动生成。查看当前值：`grep ^ADMIN_BOOTSTRAP_PASSWORD .env`。
@@ -197,17 +209,20 @@ PG_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{e
 docker exec postgres sh -c \
   'PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$1" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select 1"' \
   sh "${PG_IP}"
-curl -fsS "https://${PROM_HOST}:${CONSOLE_PORT:-443}/"                # console SPA
+# console SPA —— HTTPS + 自签证书 → 加 -k。端口是**主机**端口
+# （CONSOLE_HTTPS_PORT），容器内固定 443。
+curl -fsSk "https://${PROM_HOST}:${CONSOLE_HTTPS_PORT:-443}/"
 # 容器内 reach 一次（捕获 Mac/OrbStack 上宿主机 EXTERNAL_IP 偶发不能
-# 到达、但容器其实正常的场景）：
-docker exec grafana wget -qO- --timeout=3 \
-  "http://console:${CONSOLE_PORT:-443}/"
+# 到达、但容器其实正常的场景）。用容器内端口 443；证书是自签的，
+# 所以 curl -k -L（busybox wget 没有 insecure 选项）。
+docker exec grafana curl -ksS -L -o /dev/null -w '%{http_code}' \
+  "https://console:443/"
 curl -fsS "http://${PROM_HOST}:3000/api/health"                       # grafana
 # marketplace-api —— /api/v1/health 是唯一免认证的端点。自签证书
 # （复用 console 那套）→ 加 -k。
 curl -fsSk "https://${PROM_HOST}:${MARKETPLACE_PORT:-8443}/api/v1/health"
 
-# 端到端 GraphQL（浏览器 → console → 后端）—— CONSOLE_PORT 通了再做：
+# 端到端 GraphQL（浏览器 → console → 后端）—— console 起来之后再做：
 curl -fsS -X POST "http://localhost:${BACKEND_PORT:-8080}/query" \
   -H 'Content-Type: application/json' \
   -d '{"query":"{ __typename }"}'
@@ -327,12 +342,12 @@ docker compose -p agent-platform exec postgres \
 | 配置项 | 控制什么 | 重载方式 |
 |---|---|---|
 | `EXTERNAL_IP`, `BIND_IP` | console/grafana/prometheus 绑定的网卡 | `docker compose up -d`（重建容器，应用新端口绑定） |
-| `CONSOLE_PORT` | 映射到 console :443（HTTPS）的主机端口 | `docker compose up -d` |
+| `CONSOLE_HTTPS_PORT`、`CONSOLE_HTTP_PORT` | 映射到 console :443（HTTPS）/ :80（明文跳转）的主机端口 | `docker compose up -d` |
 | `BACKEND_PORT` | 映射到 backend :8080（回环）的主机端口 | `docker compose up -d` |
 | `ALLOWED_ORIGINS` | backend CORS 白名单 | `docker compose restart backend` |
 | `ADMIN_BOOTSTRAP_PASSWORD` | 管理员登录 | `docker compose restart backend` |
 | `LITELLM_RECONCILE_*`、`POOL_SYNC_*`、`DB_MAX_*`、`SECRETS_AUDIT_ENABLED`、`SECRETS_ROTATION_INTERVAL_SECONDS` | 后端运行时调优 | `docker compose restart backend` |
-| `LITELLM_MASTER_KEY`、`LITELLM_SALT_KEY` | litellm admin API | `docker compose restart litellm`（并重跑引用过旧 key 的缓存配置） |
+| `LITELLM_MASTER_KEY`、`LITELLM_SALT_KEY` | litellm admin API | **重跑 `./install.sh up`** —— 它会用新 key 重新渲染 `prometheus.yml` 并通知 prometheus 重载（只 `docker compose restart litellm` 的话，prometheus 还在用旧 bearer 抓，litellm 那个 target 会 401 变 DOWN） |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | 数据库身份 | **不支持热更新** —— 重跑 `./install.sh up`，会把活着的库对齐到 `.env`（不丢数据） |
 | `IMAGE_REGISTRY` | 把全栈镜像切换到私有仓库 | `docker compose pull && docker compose up -d` |
 | `LITELLM_IMAGE` / `BACKEND_IMAGE` / `CONSOLE_IMAGE` / `POSTGRES_IMAGE` / `REDIS_IMAGE` / `PROMETHEUS_IMAGE` / `GRAFANA_IMAGE` | 各服务的镜像 tag | `docker compose pull && docker compose up -d` |
