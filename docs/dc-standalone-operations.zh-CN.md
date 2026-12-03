@@ -17,19 +17,24 @@
 > └── scripts/preflight.sh + load-images.sh
 > ```
 >
-> 同级目录：`agent-platform-images-<v>-<arch>/images/images.tar.gz`（离线镜像包）、
-> `agent-platform-marketplace-dist-<v>/dist/`（agent 包完整包，可选）
+> 同级目录：`agent-platform-marketplace-dist-<v>/dist/`（agent 包完整包，可选）、
+> `agent-platform-images-<v>-<arch>/images/images.tar.gz`（离线镜像包 —— 发布包
+> **不含**它，需要气隙安装时由运维用 `make package-images` 自建）
 
 ---
 
-## 1. 用发布包部署（离线）
+## 1. 用发布包部署
+
+发布包提供的是 **flavor tarball** 和 **marketplace agent 包完整包**，
+**不含镜像包** —— 默认安装路径在安装时从 `quay.io` 拉取所有镜像，
+目标主机需要有 registry 访问权限。气隙安装见
+[§1.1](#11-离线部署目标机访问不到-registry)。
 
 ```bash
 # 在目标主机（Linux 机器，已装 docker）：
 mkdir -p /opt/agent-platform && cd /opt/agent-platform
 
 # 把 tar 包解压到同级目录：
-tar -xzf /path/to/agent-platform-images-<v>-<arch>.tar.gz  # → agent-platform-images-<v>-<arch>/
 tar -xzf /path/to/agent-platform-dc-standalone-<v>.tar.gz  # → agent-platform-dc-standalone-<v>/
 # 可选 —— agent 包完整包（441MB）。必须是 flavor 目录的**同级**目录：
 # install.sh 找的是 ../agent-platform-marketplace-dist-*/dist
@@ -43,6 +48,72 @@ $EDITOR .env
 
 ./install.sh
 ```
+
+### 1.1 离线部署（目标机访问不到 registry）
+
+先在能访问 `quay.io` 的机器上把镜像导出来，再把镜像包带到目标机。
+
+**导出哪些镜像。**
+[`origin-images-list.txt`](../origin-images-list.txt) 是权威清单 —— 每行一个
+`<repo>:<tag>`，和 compose / helm manifest 里的默认镜像引用完全一致：
+
+| 镜像 | 作用 |
+|---|---|
+| `quay.io/vmware-ai/litellm:v1.89.4` | LiteLLM 数据面 |
+| `quay.io/vmware-ai/agent-platform-backend:latest` | 后端控制面 |
+| `quay.io/vmware-ai/agent-platform-console:latest` | console SPA + nginx |
+| `quay.io/vmware-ai/postgres:16` | postgres |
+| `quay.io/vmware-ai/redis:7` | redis |
+| `quay.io/vmware-ai/prometheus:v3.5.4` | prometheus |
+| `quay.io/vmware-ai/grafana:10.4.0` | grafana |
+| `quay.io/vmware-ai/opentelemetry-collector-contrib:0.110.0` | OTel collector（request_log 采集） |
+| `quay.io/vmware-ai/agent-marketplace-api:latest` | marketplace-api（agent 包 + 技能） |
+
+**怎么导出。** 按目标机的架构选包（x86_64 → `amd64`，aarch64 → `arm64`）：
+
+```bash
+make package-images-amd64      # → dist/agent-platform-images-<ver>-amd64.tar.gz
+make package-images-arm64      # → dist/agent-platform-images-<ver>-arm64.tar.gz
+```
+
+它会按目标架构逐个拉镜像、`docker save` 合成一个 tar、gzip、写
+`SHA256SUMS`，最后把整个 `agent-platform-images-<ver>-<arch>/` 目录打成
+tarball。手工做也可以：
+
+```bash
+case "$(uname -m)" in
+  x86_64)  IMG_ARCH=linux/amd64 ;;
+  aarch64|arm64) IMG_ARCH=linux/arm64 ;;
+esac
+
+while read -r img; do
+  [[ -z "$img" || "$img" == \#* ]] && continue
+  docker pull --platform="$IMG_ARCH" "$img"
+done < origin-images-list.txt
+
+docker save --platform="$IMG_ARCH" \
+  -o images.tar $(grep -v '^#' origin-images-list.txt | grep -v '^$')
+gzip images.tar
+sha256sum images.tar.gz > SHA256SUMS
+```
+
+**在目标机上离线部署。** 把镜像包带过去（scp / 移动介质 / U 盘都行），
+解到 flavor 目录的**同级**位置，然后照常跑 `install.sh`：
+
+```bash
+cd /opt/agent-platform
+tar -xzf "agent-platform-images-<ver>-amd64.tar.gz"   # → ./agent-platform-images-<ver>-amd64/
+tar -xzf agent-platform-dc-standalone-<ver>.tar.gz    # → ./agent-platform-dc-standalone-<ver>/
+cd agent-platform-dc-standalone-<ver>
+cp .env.example .env
+$EDITOR .env
+./install.sh    # 找到 ../agent-platform-images-*/images/images.tar.gz → docker load
+```
+
+`install.sh` 会在 flavor 目录旁边找镜像包
+（`../agent-platform-images-*/images/images.tar.gz`），找到就 `docker load`，
+不再走 `docker compose pull`。镜像包放在别处的话，用
+`--images=<path-to-images.tar.gz>` 显式指定。
 
 `install.sh` 会按顺序执行：
 
@@ -67,8 +138,10 @@ $EDITOR .env
    URL 就追加。
 7. 跑 `scripts/preflight.sh`（docker、compose 插件、架构、磁盘）。
 8. 如 `manifest.yaml` 里 `images.sha256` 非空，先校验 SHA256，
-   再 `scripts/load-images.sh ../images/images.tar.gz` →
-   `docker load -i`。（源码树模式走 `docker compose pull`。）
+   再 `scripts/load-images.sh ../agent-platform-images-*/images/images.tar.gz`
+   → `docker load -i`。只有运维自建了镜像包并放在同级目录时才会走这一步；
+   否则本发布包不含镜像包，安装时直接从 registry 拉
+   （`docker compose pull`）。
 9. **渲染 `prometheus.yml.tmpl` → `prometheus.yml`** 到 `manifests/`
    —— 把 `LITELLM_MASTER_KEY` 代入 Bearer 凭据，使 prometheus 能抓
    litellm 的 `/metrics`。每次 install 都重新渲染，密钥轮换后自动
@@ -449,7 +522,7 @@ docker compose -p agent-platform up -d
 
 ```
 <deploy-root>/                              # tar 包解压出来的目录
-├── agent-platform-images-<v>-<arch>/     # 离线镜像包（同级；可选）
+├── agent-platform-images-<v>-<arch>/     # 离线镜像包（同级；可选；发布包不含，需自建）
 ├── agent-platform-marketplace-dist-<v>/   # agent 包完整包（同级；可选）
 │   └── dist/                              #   index.json + *.tar.gz + *.sha256
 └── agent-platform-dc-standalone-<v>/      # ← install-root

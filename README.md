@@ -132,8 +132,9 @@ Each per-flavor tarball is **fully self-contained**: extract → `cp .env.exampl
 > If you need an offline / air-gapped install, build your own bundle on a
 > host that has `quay.io` access, using the canonical image list as input.
 > Pick the per-arch bundle matching your target host (`amd64` for x86_64,
-> `arm64` for aarch64), extract it as a sibling of the flavor tarball, and
-> pass `--images=<path-to-images.tar.gz>` to `install.sh`. See
+> `arm64` for aarch64), extract it as a sibling of the flavor tarball —
+> `install.sh` auto-loads it — or pass
+> `--images=<path-to-images.tar.gz>` explicitly. See
 > [**Offline install**](#offline-install-build-your-own-image-bundle) below.
 
 ## Install on a target machine
@@ -168,6 +169,18 @@ The canonical image list is [`origin-images-list.txt`](origin-images-list.txt)
 — one `<repo>:<tag>` per line. The list is the single source of truth
 for every image the stack pulls at install time; to upgrade, bump the
 manifest's default image refs and this list together.
+
+| Image | Role |
+|---|---|
+| `quay.io/vmware-ai/litellm:v1.89.4` | LiteLLM data plane |
+| `quay.io/vmware-ai/agent-platform-backend:latest` | backend control plane |
+| `quay.io/vmware-ai/agent-platform-console:latest` | console SPA + nginx |
+| `quay.io/vmware-ai/postgres:16` | postgres |
+| `quay.io/vmware-ai/redis:7` | redis |
+| `quay.io/vmware-ai/prometheus:v3.5.4` | prometheus |
+| `quay.io/vmware-ai/grafana:10.4.0` | grafana |
+| `quay.io/vmware-ai/opentelemetry-collector-contrib:0.110.0` | OTel collector (request-log ingest) |
+| `quay.io/vmware-ai/agent-marketplace-api:latest` | marketplace-api (agent packages + skills) |
 
 **Build a per-arch offline bundle on a host with `quay.io` access:**
 

@@ -25,18 +25,25 @@ check health, update config, and tear down. The narrative quickstart is in
 > └── scripts/preflight.sh + load-images.sh
 > ```
 >
-> Sibling: `agent-platform-images-<v>/images/images.tar.gz` (offline image bundle)
+> Sibling: `agent-platform-marketplace-dist-<v>/dist/` (agent-package bundle),
+> `agent-platform-images-<v>-<arch>/images/images.tar.gz` (offline image bundle
+> — the release ships no image bundle; export your own)
 
 ---
 
-## 1. Deploy from a release tarball (offline)
+## 1. Deploy from a release tarball
+
+The release publishes the **flavor tarball** and the **marketplace
+agent-package bundle**. It ships **no image bundle** — the default install
+pulls every image from `quay.io` at install time, so the target host needs
+registry access. [§1.1](#11-offline-install-no-registry-access-on-the-target)
+covers the air-gapped case.
 
 ```bash
 # On the target host (Linux box, docker installed):
 mkdir -p /opt/agent-platform && cd /opt/agent-platform
 
 # Lay out the tarballs as siblings:
-tar -xzf /path/to/agent-platform-images-<v>-<arch>.tar.gz  # produces agent-platform-images-<v>-<arch>/
 tar -xzf /path/to/agent-platform-dc-standalone-<v>.tar.gz  # produces agent-platform-dc-standalone-<v>/
 # optional — the agent-package bundle (441MB). Must be a SIBLING of the
 # flavor dir: install.sh looks for ../agent-platform-marketplace-dist-*/dist
@@ -50,6 +57,75 @@ $EDITOR .env
 
 ./install.sh
 ```
+
+### 1.1 Offline install (no registry access on the target)
+
+Export the images first, on a host that can reach `quay.io`, then bring the
+bundle to the target.
+
+**Which images.** [`origin-images-list.txt`](../origin-images-list.txt) is the
+canonical list — one `<repo>:<tag>` per line, and the same refs the compose /
+helm manifests use by default:
+
+| Image | Role |
+|---|---|
+| `quay.io/vmware-ai/litellm:v1.89.4` | LiteLLM data plane |
+| `quay.io/vmware-ai/agent-platform-backend:latest` | backend control plane |
+| `quay.io/vmware-ai/agent-platform-console:latest` | console SPA + nginx |
+| `quay.io/vmware-ai/postgres:16` | postgres |
+| `quay.io/vmware-ai/redis:7` | redis |
+| `quay.io/vmware-ai/prometheus:v3.5.4` | prometheus |
+| `quay.io/vmware-ai/grafana:10.4.0` | grafana |
+| `quay.io/vmware-ai/opentelemetry-collector-contrib:0.110.0` | OTel collector (request-log ingest) |
+| `quay.io/vmware-ai/agent-marketplace-api:latest` | marketplace-api (agent packages + skills) |
+
+**How to export.** Build the bundle for the target's architecture (`amd64`
+for x86_64, `arm64` for aarch64):
+
+```bash
+make package-images-amd64      # → dist/agent-platform-images-<ver>-amd64.tar.gz
+make package-images-arm64      # → dist/agent-platform-images-<ver>-arm64.tar.gz
+```
+
+That pulls each image at the target arch, `docker save`s them into one
+tarball, gzips it, writes `SHA256SUMS` next to it, and tars the whole
+`agent-platform-images-<ver>-<arch>/` tree. To do it by hand:
+
+```bash
+case "$(uname -m)" in
+  x86_64)  IMG_ARCH=linux/amd64 ;;
+  aarch64|arm64) IMG_ARCH=linux/arm64 ;;
+esac
+
+while read -r img; do
+  [[ -z "$img" || "$img" == \#* ]] && continue
+  docker pull --platform="$IMG_ARCH" "$img"
+done < origin-images-list.txt
+
+docker save --platform="$IMG_ARCH" \
+  -o images.tar $(grep -v '^#' origin-images-list.txt | grep -v '^$')
+gzip images.tar
+sha256sum images.tar.gz > SHA256SUMS
+```
+
+**Deploy offline on the target.** Bring the bundle over (scp, sneakernet,
+USB…), extract it as a **sibling** of the flavor dir, then run the same
+`install.sh`:
+
+```bash
+cd /opt/agent-platform
+tar -xzf "agent-platform-images-<ver>-amd64.tar.gz"   # → ./agent-platform-images-<ver>-amd64/
+tar -xzf agent-platform-dc-standalone-<ver>.tar.gz    # → ./agent-platform-dc-standalone-<ver>/
+cd agent-platform-dc-standalone-<ver>
+cp .env.example .env
+$EDITOR .env
+./install.sh    # finds ../agent-platform-images-*/images/images.tar.gz → docker load
+```
+
+`install.sh` looks for the bundle next to the flavor dir
+(`../agent-platform-images-*/images/images.tar.gz`) and does `docker load`
+instead of `docker compose pull`. If the bundle lives somewhere else, pass
+`--images=<path-to-images.tar.gz>`.
 
 `install.sh` will, in order:
 
@@ -75,8 +151,11 @@ $EDITOR .env
    append if non-empty but missing that URL.
 7. Run `scripts/preflight.sh` (docker, compose plugin, arch, disk).
 8. Verify SHA256 against `manifest.yaml` if a non-empty `images.sha256`
-   is set, then `scripts/load-images.sh ../images/images.tar.gz` →
-   `docker load -i`. (Source-tree path goes `docker compose pull` instead.)
+   is set, then `scripts/load-images.sh ../agent-platform-images-*/images/images.tar.gz`
+   → `docker load -i`. Only happens when the operator built their own
+   image bundle and left it as a sibling — otherwise the install pulls
+   from the registry (`docker compose pull`), since this release ships no
+   image bundle.
 9. **Render `prometheus.yml.tmpl` → `prometheus.yml`** in `manifests/` —
    substitutes the same `LITELLM_MASTER_KEY` into Bearer credentials so
    prometheus can scrape litellm's `/metrics`. Re-renders every install so
@@ -577,7 +656,7 @@ docker compose -p agent-platform up -d
 
 ```
 <deploy-root>/                              # the dir the tarballs were extracted into
-├── agent-platform-images-<v>-<arch>/     # offline image bundle (sibling; optional)
+├── agent-platform-images-<v>-<arch>/     # offline image bundle (sibling; optional — NOT in the release, build your own)
 ├── agent-platform-marketplace-dist-<v>/   # agent-package bundle (sibling; optional)
 │   └── dist/                              #   index.json + *.tar.gz + *.sha256
 └── agent-platform-dc-standalone-<v>/      # ← the install-root

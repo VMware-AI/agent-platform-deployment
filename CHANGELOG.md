@@ -79,18 +79,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `latest`/`v0.2.0` tags still carry the old `/api/` paths.
 
 ### Fixed
-- **The k8s flavors looked for the offline image bundle under the wrong
-  name.** `k8s-standalone` and `k8s-ha` (and `dc-distribution`) looked for a
+- **The self-built offline image bundle was looked for under the wrong
+  name.** `k8s-standalone`, `k8s-ha` and `dc-distribution` looked for a
   hardcoded `../images/images.tar.gz`, but `make package-images` produces
-  `agent-platform-images-<v>-<arch>/` — the sibling name the release
-  layout actually uses. Their READMEs compounded it by documenting
-  `tar -xzf agent-platform-images-<ver>.tar.gz # → ./images/` and a
-  flavor dir named `k8s-standalone/` (the tarball extracts to
-  `agent-platform-k8s-standalone-<ver>/`). Following the docs therefore
-  left the bundle unfound, and the install aborted with
-  *"images bundle not found"*. All three now glob for the canonical
-  `../agent-platform-images-*/images/images.tar.gz` first (the bare
-  `images/` name stays as a fallback), and the READMEs were corrected.
+  `agent-platform-images-<v>-<arch>/` — the sibling name the docs tell
+  operators to use. Their READMEs compounded it by documenting
+  `tar -xzf agent-platform-images-<ver>.tar.gz # → ./images/` and a flavor
+  dir named `k8s-standalone/` (the tarball extracts to
+  `agent-platform-k8s-standalone-<ver>/`). An operator following the docs
+  therefore got *"images bundle not found"*. All three now glob for the
+  canonical `../agent-platform-images-*/images/images.tar.gz` first (the
+  bare `images/` name stays as a fallback).
 - **A fresh install could never bring the backend up.**
   `generate-secrets.sh` filled `ADMIN_BOOTSTRAP_PASSWORD` with
   `openssl rand -hex 16` — and plain hex only ever emits `[0-9a-f]`, so it
@@ -270,6 +269,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credential rotation, when the connection pool has to re-authenticate.
   `/healthz` called that "healthy" while the API was still failing every
   query, which produced a false smoke-test failure on each rotation.
+- **The offline-install path is now documented end to end.** This release
+  ships **no** image bundle — the default install pulls every image from
+  `quay.io` — but the docs contradicted each other about it: the k8s
+  READMEs showed an image tarball being extracted alongside the release
+  tarball, while the root README said no such bundle was published. The
+  root README, all four flavor READMEs and both operations manuals now
+  spell out the same three steps: **which** images to export
+  (`origin-images-list.txt`, with a per-image role table), **how** to
+  export them (`make package-images-<arch>`, or the manual
+  pull → `docker save` → `sha256sum` loop), and **how to deploy** the
+  exported bundle on the target — extract it as a **sibling** of the
+  flavor dir, where `install.sh` auto-loads it, or pass
+  `--images=<path>`.
 
 ### Added (packaging)
 - **`make package-marketplace-dist`** — builds

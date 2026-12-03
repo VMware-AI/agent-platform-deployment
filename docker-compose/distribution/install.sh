@@ -83,8 +83,9 @@ fi
 if [[ ${SKIP_IMAGE_LOAD} -eq 0 ]]; then
   if [[ ! -f "${IMAGES_GZ}" ]]; then
     echo "ERROR: images bundle not found at ${IMAGES_GZ}" >&2
-    echo "       extract agent-platform-images-<v>-<arch>.tar.gz as a sibling of this" >&2
-    echo "       directory, OR pass --images=<path>" >&2
+    echo "       this release ships no image bundle — build one with 'make package-images'" >&2
+    echo "       (the image list is origin-images-list.txt) and extract it as a sibling" >&2
+    echo "       of this directory, OR pass --images=<path>" >&2
     exit 1
   fi
   echo ">>> loading images from ${IMAGES_GZ}"

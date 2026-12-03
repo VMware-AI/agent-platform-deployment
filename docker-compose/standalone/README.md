@@ -53,7 +53,14 @@ The same `install.sh` works for both layouts:
 | Layout | Trigger | Image source |
 |---|---|---|
 | **Source tree** (this dir) | `git clone … && cd docker-compose/standalone && ./install.sh` | `docker compose pull` (registry) |
-| **Release tarball** | `tar -xzf agent-platform-dc-standalone-<v>.tar.gz && cd … && ./install.sh` | `load-images.sh ../images/images.tar.gz` (offline bundle) |
+| **Release tarball** | `tar -xzf agent-platform-dc-standalone-<v>.tar.gz && cd … && ./install.sh` | `docker compose pull` (registry), or `docker load` from a self-built sibling bundle |
+
+> **This release publishes no offline image bundle** — the default install
+> pulls every image from `quay.io`, so the target host needs registry access.
+> For an air-gapped install, export your own bundle (see
+> [Offline install](#offline-install-air-gapped) below) and leave it as a
+> **sibling** of this dir: `install.sh` then `docker load`s
+> `../agent-platform-images-*/images/images.tar.gz` instead of pulling.
 
 First run:
 - `install.sh` generates `.env` from `.env.example`. **`EXTERNAL_IP` is
@@ -105,6 +112,38 @@ After it boots:
 > will reject every `/query` request with a CORS error. The `install.sh`
 > banner prints the exact line to add — copy it from there.
 > See [dc-standalone-operations.md §3](../../docs/dc-standalone-operations.md) for the full procedure.
+
+### Offline install (air-gapped)
+
+The release ships **no** image bundle — you export the images yourself, from
+a host that can reach `quay.io`:
+
+```bash
+# 1. export — origin-images-list.txt is the canonical list of what to pull
+make package-images-amd64      # → dist/agent-platform-images-<ver>-amd64.tar.gz
+make package-images-arm64      # → …-arm64.tar.gz (match the target's arch)
+```
+
+The bundle holds every image the compose file references — LiteLLM, the
+backend, the console, postgres, redis, prometheus, grafana, the OTel
+collector and marketplace-api — as one `images/images.tar.gz` plus a
+`SHA256SUMS` sidecar. The authoritative list is
+[`origin-images-list.txt`](../../origin-images-list.txt); for a manual
+export (no Makefile) see the root
+[README's offline section](../../README.md#offline-install-build-your-own-image-bundle).
+
+```bash
+# 2. bring it to the target host and extract it as a SIBLING of the flavor dir
+tar -xzf "agent-platform-images-<ver>-amd64.tar.gz"   # → ./agent-platform-images-<ver>-amd64/
+
+# 3. install — install.sh finds the sibling bundle and does docker load
+cd agent-platform-dc-standalone-<ver>
+cp .env.example .env
+$EDITOR .env
+./install.sh
+#    or, if the bundle lives elsewhere:
+./install.sh --images=/path/to/images/images.tar.gz
+```
 
 For health checks, log tails, config-update reload scope, uninstall, and
 upgrade paths, see **[dc-standalone-operations.md](../../docs/dc-standalone-operations.md)**.
