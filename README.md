@@ -120,7 +120,10 @@ Each per-flavor tarball is **fully self-contained**: extract → `cp .env.exampl
 > (`agent-platform-marketplace-dist-<v>.tar.gz`) rather than part of the
 > flavor tarball. Extract it as a sibling of the flavor tarball and
 > `install.sh` picks it up; without it the stack still installs, just with an
-> empty agent catalog. Currently only `dc-standalone` consumes it.
+> empty agent catalog. Currently only `dc-standalone` consumes it — but the
+> bundle itself is flavor-agnostic, and `install.sh` also finds it at the
+> repo root / in the repo's `dist/` in a source checkout, or wherever
+> `--marketplace-dist=<dir>` points.
 
 > 📦 **This release does NOT ship an offline image bundle.** The default
 > install path pulls images directly from `quay.io/vmware-ai/<image>` at
@@ -154,6 +157,7 @@ cp .env.example .env
 - `--images=<path>`           (default: `./<flavor-root>/../agent-platform-images-*/images/images.tar.gz` if a sibling bundle exists; otherwise pulls from the registry)
 - `--skip-image-load`         (skip the image-acquisition step entirely; the registry pull or `docker load` is also skipped)
 - `--namespace=<name>`        (k8s-* only; default `agent-platform`)
+- `--marketplace-dist=<dir>`  (dc-standalone only; the agent-package bundle to seed the catalog from — default: the sibling `../agent-platform-marketplace-dist-*/dist`, or the repo's `dist/` in a source checkout)
 
 For k8s-ha, `PG_HOST`, `REDIS_HOST`, and `INGRESS_HOST` are **required**
 in your `.env` — install.sh validates this before doing anything.

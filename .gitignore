@@ -66,8 +66,15 @@ docker-compose/**/manifests/*.pem
 # install.sh probes for these next to the flavor dir: the offline image
 # bundle and the marketplace agent-package bundle. The operator extracts
 # them there; they are large, machine-local, and never part of the repo.
+# Any flavor dir can have siblings (docker-compose/standalone/,
+# docker-compose/distribution/, k8s/standalone/, k8s/ha/), and a source
+# checkout also looks at the repo root.
+/agent-platform-images-*/
+/agent-platform-marketplace-dist-*/
 docker-compose/agent-platform-images-*/
 docker-compose/agent-platform-marketplace-dist-*/
+k8s/agent-platform-images-*/
+k8s/agent-platform-marketplace-dist-*/
 
 # --- marketplace runtime state ---
 # The marketplace flavor's `manifests/marketplace/` holds two kinds of content:

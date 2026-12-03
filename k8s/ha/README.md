@@ -87,9 +87,10 @@ cd k8s/ha
 From a release tarball:
 
 ```bash
-tar -xzf agent-platform-images-<ver>.tar.gz
-tar -xzf agent-platform-k8s-ha-<ver>.tar.gz
-cd k8s-ha
+# The image bundle is a SIBLING of the flavor dir — extract it next to it.
+tar -xzf "agent-platform-images-<ver>-<arch>.tar.gz"  # → ./agent-platform-images-<ver>-<arch>/
+tar -xzf agent-platform-k8s-ha-<ver>.tar.gz            # → ./agent-platform-k8s-ha-<ver>/
+cd agent-platform-k8s-ha-<ver>
 cp .env.example .env
 $EDITOR .env        # MUST set PG_HOST, REDIS_HOST, INGRESS_HOST + secrets
 ./install.sh

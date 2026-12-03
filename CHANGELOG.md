@@ -8,6 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`--marketplace-dist=<dir>` + `MARKETPLACE_DIST_DIR`** — the
+  agent-package bundle's location is now overridable instead of being
+  pinned to "a sibling of the flavor dir". `install.sh` resolves it in
+  this order (first hit wins): the `--marketplace-dist` flag, then
+  `MARKETPLACE_DIST_DIR` (from `.env` or the shell env), then
+  `<flavor-root>/../agent-platform-marketplace-dist-*/dist` (the release
+  layout — unchanged), then, **in a source checkout only**, the repo root
+  `agent-platform-marketplace-dist-*/dist` and the repo's
+  `dist/agent-platform-marketplace-dist-*/dist` (the output of
+  `make package-marketplace-dist`). The flag accepts either the `dist/`
+  dir (the one holding `index.json`) or the bundle dir containing it.
+  - The last two candidates matter because the bundle is a **flavor-agnostic**
+    release artifact — extracting it once at the repo root serves every
+    flavor, and a source checkout no longer needs a second 441MB copy
+    unpacked under `docker-compose/`.
+  - The release layout is untouched: candidate 3 is still probed first, and
+    candidates 4/5 only apply when the repo's `common/scripts/` marker
+    exists (i.e. a checkout, never a released tarball).
+- **`common/scripts/locate-bundle.sh`** — the single source of truth for
+  "where is the sibling release bundle?". Every flavor's `install.sh` now
+  sources it, so the offline-image-bundle lookup no longer differs per
+  flavor. The Makefile copies it into each flavor tarball's `scripts/`.
 - **marketplace-api service in `dc-standalone`** — the
   `agent-marketplace-packages` registry joins the compose stack as a new
   service. It serves the agent package catalog, the skill zips, and the
@@ -57,6 +79,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `latest`/`v0.2.0` tags still carry the old `/api/` paths.
 
 ### Fixed
+- **The k8s flavors looked for the offline image bundle under the wrong
+  name.** `k8s-standalone` and `k8s-ha` (and `dc-distribution`) looked for a
+  hardcoded `../images/images.tar.gz`, but `make package-images` produces
+  `agent-platform-images-<v>-<arch>/` — the sibling name the release
+  layout actually uses. Their READMEs compounded it by documenting
+  `tar -xzf agent-platform-images-<ver>.tar.gz # → ./images/` and a
+  flavor dir named `k8s-standalone/` (the tarball extracts to
+  `agent-platform-k8s-standalone-<ver>/`). Following the docs therefore
+  left the bundle unfound, and the install aborted with
+  *"images bundle not found"*. All three now glob for the canonical
+  `../agent-platform-images-*/images/images.tar.gz` first (the bare
+  `images/` name stays as a fallback), and the READMEs were corrected.
 - **A fresh install could never bring the backend up.**
   `generate-secrets.sh` filled `ADMIN_BOOTSTRAP_PASSWORD` with
   `openssl rand -hex 16` — and plain hex only ever emits `[0-9a-f]`, so it

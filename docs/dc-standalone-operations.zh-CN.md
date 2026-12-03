@@ -17,7 +17,8 @@
 > └── scripts/preflight.sh + load-images.sh
 > ```
 >
-> 同级目录：`agent-platform-images-<v>/images/images.tar.gz`（离线镜像包）
+> 同级目录：`agent-platform-images-<v>-<arch>/images/images.tar.gz`（离线镜像包）、
+> `agent-platform-marketplace-dist-<v>/dist/`（agent 包完整包，可选）
 
 ---
 
@@ -27,9 +28,12 @@
 # 在目标主机（Linux 机器，已装 docker）：
 mkdir -p /opt/agent-platform && cd /opt/agent-platform
 
-# 把两个 tar 包解压到同级目录：
-tar -xzf /path/to/agent-platform-images-<v>.tar.gz       # → agent-platform-images-<v>/
-tar -xzf /path/to/agent-platform-dc-standalone-<v>.tar.gz # → agent-platform-dc-standalone-<v>/
+# 把 tar 包解压到同级目录：
+tar -xzf /path/to/agent-platform-images-<v>-<arch>.tar.gz  # → agent-platform-images-<v>-<arch>/
+tar -xzf /path/to/agent-platform-dc-standalone-<v>.tar.gz  # → agent-platform-dc-standalone-<v>/
+# 可选 —— agent 包完整包（441MB）。必须是 flavor 目录的**同级**目录：
+# install.sh 找的是 ../agent-platform-marketplace-dist-*/dist
+tar -xzf /path/to/agent-platform-marketplace-dist-<v>.tar.gz # → agent-platform-marketplace-dist-<v>/
 
 cd agent-platform-dc-standalone-<v>
 cp .env.example .env
@@ -408,11 +412,13 @@ docker compose -p agent-platform top backend
 - **`--purge` 会删除 `.secrets_encryption_key`**。这是有意且有破坏性的：
   丢了它会让 `platform_secrets` 里所有加密凭证变成无法解密的死数据。
   如果还需要恢复任何加密凭证，**执行 `--purge` 之前务必先备份**。
-- `agent-platform-images-*/` 目录在 install-root 的兄弟位置（不是
-  install-root 下），是运维从离线镜像包 tarball 解出来的。
-  **`--purge` 不会删它**——它是运维的部署资产，不是运行时状态。
-  保留它能让下一次 `./install.sh up` 直接复用，不用重新下载/解包。
-  想手动删的话：`rm -rf <flavor-root>/../agent-platform-images-*`。
+- `agent-platform-images-*/` 和 `agent-platform-marketplace-dist-*/` 目录在
+  install-root 的兄弟位置（不是 install-root 下），是运维从离线镜像包 /
+  agent 包 tarball 解出来的。
+  **`--purge` 不会删它们**——它们是运维的部署资产，不是运行时状态。
+  保留它们能让下一次 `./install.sh up` 直接复用，不用重新下载/解包。
+  想手动删的话：`rm -rf <flavor-root>/../agent-platform-images-*`、
+  `rm -rf <flavor-root>/../agent-platform-marketplace-dist-*`。
 - `certs/` 下的 TLS 证书和 `manifests/tls.crt` / `manifests/tls.key`
   （install.sh 把它们 stage 到 manifests/，让 compose 的相对路径
   bind-mount 能解析）都会被 `--purge` 一起删掉。
@@ -442,32 +448,36 @@ docker compose -p agent-platform up -d
 ## 9. 部署完成后的文件系统布局
 
 ```
-<install-root>/                           # 由 tarball 解压得到
-├── .env                                  # install.sh 创建（或先 `cp .env.example .env`）
-├── .secrets_encryption_key               # install.sh 创建（SECRETS_ENCRYPTION_KEY 的镜像备份）
-├── certs/tls.crt + tls.key               # SSL_CERT_PATH/SSL_KEY_PATH 没设时由 install.sh 创建
-├── install.sh, verify.sh, uninstall.sh
-├── README.md, dc-standalone-operations.md
-├── manifest.yaml
-├── prometheus.yml.tmpl                   # 渲染前的源模板
-├── prometheus.yml                        # 渲染后产物；gitignored；mode 600
-├── config/
-│   └── litellm-config.yaml
-├── manifests/
-│   ├── docker-compose.yml
-│   ├── init-db.sh
-│   └── marketplace/                      # marketplace-api（agent 包 + 技能）
-│       ├── config.yaml                   # marketplace-api 配置（只读挂载）
-│       ├── seed/                         # 空 catalog 兜底
-│       │   └── index.json                #   agents: [] —— 服务靠它正常起来
-│       ├── dist/                         # agent 包源（容器内只读）
-│       │   ├── index.json                #   install.sh 从完整包或种子落位
-│       │   └── *.tar.gz + *.sha256       #   agent 包（只有装了完整包才有）
-│       ├── skills/                       # 技能 zip 存储（容器内可写）
-│       │   └── .gitkeep                  #   console「技能管理」上传的落点
-│       └── backend-data/                 # 后端的 logo 缓存（bind-mount）
-│           └── logos/                    #   每个模板的 logo，挂在 /static/marketplace-logos/
-└── scripts/…
+<deploy-root>/                              # tar 包解压出来的目录
+├── agent-platform-images-<v>-<arch>/     # 离线镜像包（同级；可选）
+├── agent-platform-marketplace-dist-<v>/   # agent 包完整包（同级；可选）
+│   └── dist/                              #   index.json + *.tar.gz + *.sha256
+└── agent-platform-dc-standalone-<v>/      # ← install-root
+    ├── .env                              # install.sh 创建（或先 `cp .env.example .env`）
+    ├── .secrets_encryption_key           # install.sh 创建（SECRETS_ENCRYPTION_KEY 的镜像备份）
+    ├── certs/tls.crt + tls.key           # SSL_CERT_PATH/SSL_KEY_PATH 没设时由 install.sh 创建
+    ├── install.sh, verify.sh, uninstall.sh
+    ├── README.md, dc-standalone-operations.md
+    ├── manifest.yaml
+    ├── prometheus.yml.tmpl               # 渲染前的源模板
+    ├── prometheus.yml                    # 渲染后产物；gitignored；mode 600
+    ├── config/
+    │   └── litellm-config.yaml
+    ├── manifests/
+    │   ├── docker-compose.yml
+    │   ├── init-db.sh
+    │   └── marketplace/                  # marketplace-api（agent 包 + 技能）
+    │       ├── config.yaml               # marketplace-api 配置（只读挂载）
+    │       ├── seed/                     # 空 catalog 兜底
+    │       │   └── index.json            #   agents: [] —— 服务靠它正常起来
+    │       ├── dist/                     # agent 包源（容器内只读）
+    │       │   ├── index.json            #   install.sh 从完整包或种子落位
+    │       │   └── *.tar.gz + *.sha256   #   agent 包（只有装了完整包才有）
+    │       ├── skills/                   # 技能 zip 存储（容器内可写）
+    │       │   └── .gitkeep              #   console「技能管理」上传的落点
+    │       └── backend-data/             # 后端的 logo 缓存（bind-mount）
+    │           └── logos/                #   每个模板的 logo，挂在 /static/marketplace-logos/
+    └── scripts/…
 
 # Docker 状态（不在 <install-root> 里）：
 docker volume ls | grep agent-platform

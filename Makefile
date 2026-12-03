@@ -181,6 +181,7 @@ package-dc-standalone: ## Build dc-standalone self-contained tarball
 	@cp docs/README.md                           $(RELEASE_DIR_DC_STANDALONE)/DOCS-README.md
 	@cp -RL docker-compose/standalone/manifests/. $(RELEASE_DIR_DC_STANDALONE)/manifests/
 	@cp -RL docker-compose/standalone/scripts/.   $(RELEASE_DIR_DC_STANDALONE)/scripts/
+	@cp $(COMMON_SCRIPTS)/locate-bundle.sh       $(RELEASE_DIR_DC_STANDALONE)/scripts/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml
 	@rm -f $(RELEASE_DIR_DC_STANDALONE)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_DC_STANDALONE)/install.sh $(RELEASE_DIR_DC_STANDALONE)/verify.sh \
@@ -208,6 +209,7 @@ package-dc-distribution: ## Build dc-distribution self-contained tarball
 	@cp $(COMMON_SCRIPTS)/preflight.sh         $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
 	@cp $(COMMON_SCRIPTS)/load-images.sh        $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
 	@cp $(COMMON_SCRIPTS)/generate-secrets.sh   $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
+	@cp $(COMMON_SCRIPTS)/locate-bundle.sh      $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_DC_DISTRIBUTION)/manifest.yaml
 	@rm -f $(RELEASE_DIR_DC_DISTRIBUTION)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_DC_DISTRIBUTION)/install.sh $(RELEASE_DIR_DC_DISTRIBUTION)/verify.sh \
@@ -234,6 +236,7 @@ package-k8s-standalone: ## Build k8s-standalone (helm-based) self-contained tarb
 	@cp $(COMMON_SCRIPTS)/preflight.sh         $(RELEASE_DIR_K8S_STANDALONE)/scripts/
 	@cp $(COMMON_SCRIPTS)/load-images.sh        $(RELEASE_DIR_K8S_STANDALONE)/scripts/
 	@cp $(COMMON_SCRIPTS)/generate-secrets.sh   $(RELEASE_DIR_K8S_STANDALONE)/scripts/
+	@cp $(COMMON_SCRIPTS)/locate-bundle.sh      $(RELEASE_DIR_K8S_STANDALONE)/scripts/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_K8S_STANDALONE)/manifest.yaml
 	@rm -f $(RELEASE_DIR_K8S_STANDALONE)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_K8S_STANDALONE)/install.sh $(RELEASE_DIR_K8S_STANDALONE)/verify.sh \
@@ -257,6 +260,7 @@ package-k8s-ha: ## Build k8s-ha (helm-based) self-contained tarball
 	@cp $(COMMON_SCRIPTS)/preflight.sh         $(RELEASE_DIR_K8S_HA)/scripts/
 	@cp $(COMMON_SCRIPTS)/load-images.sh        $(RELEASE_DIR_K8S_HA)/scripts/
 	@cp $(COMMON_SCRIPTS)/generate-secrets.sh   $(RELEASE_DIR_K8S_HA)/scripts/
+	@cp $(COMMON_SCRIPTS)/locate-bundle.sh      $(RELEASE_DIR_K8S_HA)/scripts/
 	@sed -i.bak "s|^version:.*|version: \"$(VERSION)\"|" $(RELEASE_DIR_K8S_HA)/manifest.yaml
 	@rm -f $(RELEASE_DIR_K8S_HA)/manifest.yaml.bak
 	@chmod +x $(RELEASE_DIR_K8S_HA)/install.sh $(RELEASE_DIR_K8S_HA)/verify.sh \

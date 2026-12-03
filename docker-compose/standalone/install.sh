@@ -17,10 +17,17 @@
 #   - otherwise pull directly from the registry (developer checkout).
 # Force either path with --images=<file> or --skip-image-load.
 #
+# Marketplace agent packages (auto):
+#   - the catalog + skill zips ship in a separate bundle
+#     (agent-platform-marketplace-dist-<v>.tar.gz). install.sh looks for it
+#     as a sibling of this flavor dir, and — in a source checkout — in the
+#     repo's dist/ (the output of `make package-marketplace-dist`).
+#     Force a path with --marketplace-dist=<dir> or MARKETPLACE_DIST_DIR=<dir>.
+#
 # Usage:
 #   install.sh [up|down|status]
 #              [--env-file=<path>] [--images=<path>] [--skip-image-load]
-#              [--namespace=<name>]
+#              [--namespace=<name>] [--marketplace-dist=<dir>]
 #
 # Sub-actions (default = up):
 #   up     bring the stack up (generates .env on first run if missing)
@@ -44,6 +51,7 @@ ENV_FILE=""
 SKIP_IMAGE_LOAD=0
 IMAGES_GZ=""
 IMAGES_GZ_OVERRIDE=0
+MARKETPLACE_DIST_OVERRIDE=""
 for arg in "$@"; do
   case "${arg}" in
     up|down|status) ACTION="${arg}" ;;
@@ -55,8 +63,9 @@ for arg in "$@"; do
     --skip-image-load)     SKIP_IMAGE_LOAD=1 ;;
     --env-file=*)          ENV_FILE="${arg#*=}" ;;
     --images=*)            IMAGES_GZ="${arg#*=}" ; IMAGES_GZ_OVERRIDE=1 ;;
+    --marketplace-dist=*)  MARKETPLACE_DIST_OVERRIDE="${arg#*=}" ;;
     -h|--help)
-      sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' | tr -d '\r'
+      sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//' | tr -d '\r'
       exit 0 ;;
     *) echo "WARN: unknown arg ${arg}" ;;
   esac
@@ -74,18 +83,38 @@ done
 HELPERS_DIR="${SCRIPT_DIR}/scripts"
 COMPOSE_FILE="${SCRIPT_DIR}/manifests/docker-compose.yml"
 ENV_TEMPLATE="${SCRIPT_DIR}/.env.example"
+
+# ---------- shared bundle locator ----------
+# The single source of truth for "where is the sibling release bundle?".
+# In the released tarball it ships next to this script (scripts/); in a
+# source checkout it lives at the repo root (common/scripts/).
+#
+# NOTE: `source` of a missing file aborts the shell even when it is the
+# left side of `||` (a failing special builtin), so the path is probed
+# with a test first — never with the source's own exit status.
+__lb_helper=""
+for __lb_c in "${SCRIPT_DIR}/scripts/locate-bundle.sh" \
+               "${SCRIPT_DIR}/../../common/scripts/locate-bundle.sh"; do
+  if [[ -f "${__lb_c}" ]]; then __lb_helper="${__lb_c}"; break; fi
+done
+if [[ -z "${__lb_helper}" ]]; then
+  echo "ERROR: locate-bundle.sh not found (looked in ${SCRIPT_DIR}/scripts/ and ${SCRIPT_DIR}/../../common/scripts/)" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+. "${__lb_helper}"
+unset __lb_c __lb_helper
+
+# Repo root when running from a source checkout, empty in a tarball.
+REPO_ROOT="$(bundle_repo_root "${SCRIPT_DIR}")"
+
 # Resolve the per-arch offline image bundle the operator extracted as a
 # sibling. The tarball creates `agent-platform-images-<v>-<arch>/` (see
 # Makefile RELEASE_DIR_IMAGES_PREFIX); we glob for that and take the
-# first match. With nullglob set, an empty IMAGES_GZ_DEFAULT means no
-# bundle found → fall through to the registry pull path below.
-shopt -s nullglob
-IMAGES_GZ_DEFAULT=""
-for candidate in "${SCRIPT_DIR}"/../agent-platform-images-*/images/images.tar.gz; do
-  IMAGES_GZ_DEFAULT="${candidate}"
-  break
-done
-shopt -u nullglob
+# first match. An empty IMAGES_GZ_DEFAULT means no bundle found → fall
+# through to the registry pull path below.
+IMAGES_GZ_DEFAULT="$(locate_bundle "${SCRIPT_DIR}" agent-platform-images \
+                       "images/images.tar.gz" || true)"
 
 # ---------- down / status ----------
 # These actions don't need an .env file (they just call `docker compose down`).
@@ -525,15 +554,56 @@ MARKETPLACE_DIR="${SCRIPT_DIR}/manifests/marketplace"
 MARKETPLACE_DIST="${MARKETPLACE_DIR}/dist"
 MARKETPLACE_SEEDS="${MARKETPLACE_DIR}/seed"
 
-# Probe for the independent dist bundle next to the flavor dir. Same
-# sibling-lookup convention as the offline image bundle above.
-shopt -s nullglob
+# Accept either the dist dir itself (the one holding index.json) or the
+# bundle dir that contains it — operators reach for both. Echo the dist dir;
+# fail if neither has an index.json.
+resolve_marketplace_dist() {
+  local p="$1"
+  if [[ -f "${p}/index.json" ]]; then
+    printf '%s\n' "${p}"
+  elif [[ -f "${p}/dist/index.json" ]]; then
+    printf '%s\n' "${p}/dist"
+  else
+    return 1
+  fi
+}
+
+# Probe for the independent dist bundle. Resolution order (first hit wins):
+#
+#   1) --marketplace-dist=<dir>       — explicit, highest priority
+#   2) $MARKETPLACE_DIST_DIR           — from .env or the shell environment
+#   3) <flavor-root>/../agent-platform-marketplace-dist-*/dist
+#                                    — the release layout: the operator
+#      extracts the bundle as a sibling of the flavor dir on the target host
+#   4) <repo-root>/agent-platform-marketplace-dist-*/dist
+#   5) <repo-root>/dist/agent-platform-marketplace-dist-*/dist
+#                                    — source-checkout only: the bundle
+#      extracted at the repo root, or the build output of
+#      `make package-marketplace-dist` (which lands in dist/)
+#
+# 3 is probed before 4/5 so the release layout keeps its exact behaviour.
+# 4/5 only apply in a source checkout — the marker is the repo's
+# common/scripts/ dir, which only exists there (the released tarball ships
+# real script files, and its parent dirs are the operator's own).
 MARKETPLACE_DIST_PKG=""
-for candidate in "${SCRIPT_DIR}"/../agent-platform-marketplace-dist-*/dist; do
-  MARKETPLACE_DIST_PKG="${candidate}"
-  break
-done
-shopt -u nullglob
+if [[ -n "${MARKETPLACE_DIST_OVERRIDE:-}" ]]; then
+  if ! MARKETPLACE_DIST_PKG="$(resolve_marketplace_dist "${MARKETPLACE_DIST_OVERRIDE}")"; then
+    echo "ERROR: --marketplace-dist=${MARKETPLACE_DIST_OVERRIDE} has no index.json" >&2
+    echo "       point it at the dist dir (…/agent-platform-marketplace-dist-<v>/dist)" >&2
+    exit 1
+  fi
+  echo ">>> marketplace dist (--marketplace-dist): ${MARKETPLACE_DIST_PKG}"
+elif [[ -n "${MARKETPLACE_DIST_DIR:-}" ]]; then
+  if ! MARKETPLACE_DIST_PKG="$(resolve_marketplace_dist "${MARKETPLACE_DIST_DIR}")"; then
+    echo "ERROR: MARKETPLACE_DIST_DIR=${MARKETPLACE_DIST_DIR} has no index.json" >&2
+    echo "       point it at the dist dir (…/agent-platform-marketplace-dist-<v>/dist)" >&2
+    exit 1
+  fi
+  echo ">>> marketplace dist (MARKETPLACE_DIST_DIR): ${MARKETPLACE_DIST_PKG}"
+else
+  MARKETPLACE_DIST_PKG="$(locate_bundle "${SCRIPT_DIR}" agent-platform-marketplace-dist \
+                           "dist" "${REPO_ROOT}" "index.json" || true)"
+fi
 
 # 清空 dist/ 的**内容**，而不是删掉目录本身。
 #
@@ -562,9 +632,12 @@ if [[ -n "${MARKETPLACE_DIST_PKG}" && -f "${MARKETPLACE_DIST_PKG}/index.json" ]]
   find "${MARKETPLACE_DIST}" -type f ! -path '*/skills/*' -exec chmod 644 {} + 2>/dev/null || true
 else
   echo ">>> no marketplace dist bundle found — seeding an empty catalog"
-  echo "    (the '智能体市场' page will be empty; extract"
-  echo "     agent-platform-marketplace-dist-<v>.tar.gz next to this directory"
-  echo "     and re-run ./install.sh up to get the agent packages)"
+  echo "    (the '智能体市场' page will be empty; get the agent packages with"
+  echo "     one of:"
+  echo "       - extract agent-platform-marketplace-dist-<v>.tar.gz next to this directory"
+  echo "       - in a source checkout: 'make package-marketplace-dist' (the repo's dist/ is picked up)"
+  echo "       - pass --marketplace-dist=<dir> (or set MARKETPLACE_DIST_DIR in .env)"
+  echo "     then re-run ./install.sh up)"
   cp -R "${MARKETPLACE_SEEDS}/." "${MARKETPLACE_DIST}/"
 fi
 chmod 644 "${MARKETPLACE_DIST}/index.json" 2>/dev/null || true

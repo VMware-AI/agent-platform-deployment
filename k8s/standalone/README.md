@@ -80,9 +80,10 @@ cd k8s/standalone
 From a release tarball:
 
 ```bash
-tar -xzf agent-platform-images-<ver>.tar.gz          # → ./images/
-tar -xzf agent-platform-k8s-standalone-<ver>.tar.gz  # → ./k8s-standalone/
-cd k8s-standalone
+# The image bundle is a SIBLING of the flavor dir — extract it next to it.
+tar -xzf "agent-platform-images-<ver>-<arch>.tar.gz"  # → ./agent-platform-images-<ver>-<arch>/
+tar -xzf agent-platform-k8s-standalone-<ver>.tar.gz    # → ./agent-platform-k8s-standalone-<ver>/
+cd agent-platform-k8s-standalone-<ver>
 cp .env.example .env
 $EDITOR .env        # set required secrets + IMAGE_* overrides if any
 ./install.sh

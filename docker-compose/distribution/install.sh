@@ -51,13 +51,40 @@ echo ">>> preflight"
 bash "${SCRIPT_DIR}/scripts/preflight.sh" --flavor="${FLAVOR}"
 
 # ---------- locate images ----------
+# The offline image bundle is a SIBLING of the flavor dir: the tarball
+# creates `agent-platform-images-<v>-<arch>/` (see Makefile
+# RELEASE_DIR_IMAGES_PREFIX) and the operator extracts it next to the
+# flavor dir. The bare `images/` name stays as a fallback for bundles
+# extracted by hand under that name.
+# The shared bundle locator: in the released tarball it ships next to this
+# script (scripts/); in a source checkout it lives at the repo root
+# (common/scripts/). `source` of a missing file aborts the shell even
+# when it is the left side of `||`, so probe the path with a test first.
+__lb_helper=""
+for __lb_c in "${SCRIPT_DIR}/scripts/locate-bundle.sh" \
+               "${SCRIPT_DIR}/../../common/scripts/locate-bundle.sh"; do
+  if [[ -f "${__lb_c}" ]]; then __lb_helper="${__lb_c}"; break; fi
+done
+if [[ -z "${__lb_helper}" ]]; then
+  echo "ERROR: locate-bundle.sh not found" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+. "${__lb_helper}"
+unset __lb_c __lb_helper
+
+if [[ -z "${IMAGES_GZ}" ]]; then
+  IMAGES_GZ="$(locate_bundle "${SCRIPT_DIR}" agent-platform-images \
+                 "images/images.tar.gz" || true)"
+fi
 if [[ -z "${IMAGES_GZ}" ]]; then
   IMAGES_GZ="$(cd "${SCRIPT_DIR}/.." && pwd)/images/images.tar.gz"
 fi
 if [[ ${SKIP_IMAGE_LOAD} -eq 0 ]]; then
   if [[ ! -f "${IMAGES_GZ}" ]]; then
     echo "ERROR: images bundle not found at ${IMAGES_GZ}" >&2
-    echo "       extract agent-platform-images-<v>.tar.gz as a sibling, OR pass --images=<path>" >&2
+    echo "       extract agent-platform-images-<v>-<arch>.tar.gz as a sibling of this" >&2
+    echo "       directory, OR pass --images=<path>" >&2
     exit 1
   fi
   echo ">>> loading images from ${IMAGES_GZ}"

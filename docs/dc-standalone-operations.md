@@ -35,9 +35,12 @@ check health, update config, and tear down. The narrative quickstart is in
 # On the target host (Linux box, docker installed):
 mkdir -p /opt/agent-platform && cd /opt/agent-platform
 
-# Lay out the two tarballs as siblings:
-tar -xzf /path/to/agent-platform-images-<v>.tar.gz       # produces agent-platform-images-<v>/
-tar -xzf /path/to/agent-platform-dc-standalone-<v>.tar.gz # produces agent-platform-dc-standalone-<v>/
+# Lay out the tarballs as siblings:
+tar -xzf /path/to/agent-platform-images-<v>-<arch>.tar.gz  # produces agent-platform-images-<v>-<arch>/
+tar -xzf /path/to/agent-platform-dc-standalone-<v>.tar.gz  # produces agent-platform-dc-standalone-<v>/
+# optional — the agent-package bundle (441MB). Must be a SIBLING of the
+# flavor dir: install.sh looks for ../agent-platform-marketplace-dist-*/dist
+tar -xzf /path/to/agent-platform-marketplace-dist-<v>.tar.gz # produces agent-platform-marketplace-dist-<v>/
 
 cd agent-platform-dc-standalone-<v>
 cp .env.example .env
@@ -535,12 +538,14 @@ Notes:
   destructive: losing it strands every encrypted credential in
   `platform_secrets`. **Back it up before `--purge` if you might want to
   recover any encrypted credentials.**
-- The `agent-platform-images-*/` dir is a sibling (not under install root)
-  that the operator extracted from the offline image-bundle tarball.
-  **`--purge` does NOT remove it** — it's the operator's install artifact,
-  not runtime state. Keeping it lets the next `./install.sh up` reuse the
-  bundle without re-downloading / re-extracting. To remove it manually:
-  `rm -rf <flavor-root>/../agent-platform-images-*`.
+- The `agent-platform-images-*/` and `agent-platform-marketplace-dist-*/`
+  dirs are siblings (not under install root) that the operator extracted
+  from the offline image-bundle / agent-package tarballs.
+  **`--purge` does NOT remove them** — they're the operator's install
+  artifacts, not runtime state. Keeping them lets the next `./install.sh up`
+  reuse the bundles without re-downloading / re-extracting. To remove them
+  manually: `rm -rf <flavor-root>/../agent-platform-images-*`,
+  `rm -rf <flavor-root>/../agent-platform-marketplace-dist-*`.
 - The TLS cert files inside `certs/` AND the staged copies under
   `manifests/tls.crt` / `manifests/tls.key` (install.sh stages them there
   so compose's relative-path bind-mounts work) are both removed by `--purge`.
@@ -571,41 +576,45 @@ docker compose -p agent-platform up -d
 ## 9. Filesystem layout after install
 
 ```
-<install-root>/                           # created from the tarball
-├── .env                                  # created by install.sh (or by `cp .env.example .env`)
-├── .secrets_encryption_key               # created by install.sh (mirror of SECRETS_ENCRYPTION_KEY)
-├── certs/tls.crt + tls.key               # created by install.sh if SSL_CERT_PATH/SSL_KEY_PATH unset
-├── install.sh, verify.sh, uninstall.sh
-├── README.md, dc-standalone-operations.md
-├── manifest.yaml
-├── prometheus.yml.tmpl                   # source for the rendered config
-├── prometheus.yml                        # generated; gitignored; mode 644
-├── config/
-│   └── litellm-config.yaml
-├── manifests/
-│   ├── docker-compose.yml
-│   ├── init-db.sh
-│   ├── grafana/
-│   ├── otel-collector/
-│   │   ├── config.template.yaml          # template; rendered → ./config.yaml on install
-│   │   ├── env.example                   # source for ./env (overrides)
-│   │   ├── env                           # generated on first run; gitignored
-│   │   ├── config.yaml                   # rendered; gitignored; mode 644
-│   │   └── README.md
-│   ├── marketplace/                      # marketplace-api (agent packages + skills)
-│   │   ├── config.yaml                   # marketplace-api config (bind-mounted ro)
-│   │   ├── seed/                         # empty-catalog fallback
-│   │   │   └── index.json                #   agents: [] — the service boots with it
-│   │   ├── dist/                         # agent package source (ro in the container)
-│   │   │   ├── index.json                #   populated by install.sh from the dist bundle or the seed
-│   │   │   └── *.tar.gz + *.sha256       #   agent packages (only with the dist bundle)
-│   │   ├── skills/                       # skill zip storage (rw in the container)
-│   │   │   └── .gitkeep                  #   console「技能管理」uploads land here
-│   │   └── backend-data/                 # backend's logo cache (bind-mounted)
-│   │       └── logos/                    #   per-template logos, served at /static/marketplace-logos/
-│   └── shared-spans/                     # runtime jsonl (otel-collector writes, backend reads)
-│       └── .gitkeep                      # dir lives in git; jsonl contents gitignored
-└── scripts/…
+<deploy-root>/                              # the dir the tarballs were extracted into
+├── agent-platform-images-<v>-<arch>/     # offline image bundle (sibling; optional)
+├── agent-platform-marketplace-dist-<v>/   # agent-package bundle (sibling; optional)
+│   └── dist/                              #   index.json + *.tar.gz + *.sha256
+└── agent-platform-dc-standalone-<v>/      # ← the install-root
+    ├── .env                              # created by install.sh (or by `cp .env.example .env`)
+    ├── .secrets_encryption_key           # created by install.sh (mirror of SECRETS_ENCRYPTION_KEY)
+    ├── certs/tls.crt + tls.key           # created by install.sh if SSL_CERT_PATH/SSL_KEY_PATH unset
+    ├── install.sh, verify.sh, uninstall.sh
+    ├── README.md, dc-standalone-operations.md
+    ├── manifest.yaml
+    ├── prometheus.yml.tmpl               # source for the rendered config
+    ├── prometheus.yml                    # generated; gitignored; mode 644
+    ├── config/
+    │   └── litellm-config.yaml
+    ├── manifests/
+    │   ├── docker-compose.yml
+    │   ├── init-db.sh
+    │   ├── grafana/
+    │   ├── otel-collector/
+    │   │   ├── config.template.yaml      # template; rendered → ./config.yaml on install
+    │   │   ├── env.example               # source for ./env (overrides)
+    │   │   ├── env                       # generated on first run; gitignored
+    │   │   ├── config.yaml               # rendered; gitignored; mode 644
+    │   │   └── README.md
+    │   ├── marketplace/                  # marketplace-api (agent packages + skills)
+    │   │   ├── config.yaml               # marketplace-api config (bind-mounted ro)
+    │   │   ├── seed/                     # empty-catalog fallback
+    │   │   │   └── index.json            #   agents: [] — the service boots with it
+    │   │   ├── dist/                     # agent package source (ro in the container)
+    │   │   │   ├── index.json            #   populated by install.sh from the dist bundle or the seed
+    │   │   │   └── *.tar.gz + *.sha256   #   agent packages (only with the dist bundle)
+    │   │   ├── skills/                   # skill zip storage (rw in the container)
+    │   │   │   └── .gitkeep              #   console「技能管理」uploads land here
+    │   │   └── backend-data/             # backend's logo cache (bind-mounted)
+    │   │       └── logos/                #   per-template logos, served at /static/marketplace-logos/
+    │   └── shared-spans/                 # runtime jsonl (otel-collector writes, backend reads)
+    │       └── .gitkeep                  # dir lives in git; jsonl contents gitignored
+    └── scripts/…
 
 # Docker state (NOT in <install-root>):
 docker volume ls | grep agent-platform

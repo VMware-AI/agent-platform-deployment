@@ -241,6 +241,30 @@ cd agent-platform-dc-standalone-<v> && ./install.sh up
 when present. Without it, the flavor still installs — with an empty catalog
 (the 「智能体市场」page shows nothing).
 
+#### Where install.sh looks for the bundle
+
+First hit wins:
+
+| # | Location | When |
+|---|---|---|
+| 1 | `--marketplace-dist=<dir>` | explicit — wins over everything |
+| 2 | `MARKETPLACE_DIST_DIR` in `.env` | explicit, persistent |
+| 3 | `<flavor-root>/../agent-platform-marketplace-dist-*/dist` | the release layout: the bundle extracted as a **sibling** of the flavor dir |
+| 4 | `<repo-root>/agent-platform-marketplace-dist-*/dist` | source checkout: the bundle extracted at the repo root |
+| 5 | `<repo-root>/dist/agent-platform-marketplace-dist-*/dist` | source checkout: the output of `make package-marketplace-dist` |
+
+Locations 4 and 5 only apply in a source checkout (the marker is the repo's
+`common/scripts/` dir). On a target host the release layout is what matters:
+extract the bundle next to the flavor dir, or point at it explicitly.
+
+`--marketplace-dist` accepts either the `dist/` dir (the one holding
+`index.json`) or the bundle dir that contains it.
+
+```bash
+# the bundle lives somewhere else entirely
+./install.sh up --marketplace-dist=/srv/agent-platform-marketplace-dist-0.2.0
+```
+
 ## 3. Console dev mode (optional)
 
 To iterate on the console source instead of running the published image, point
