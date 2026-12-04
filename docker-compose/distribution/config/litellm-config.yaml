@@ -18,7 +18,10 @@ router_settings:
   routing_strategy: latency-based-routing
   routing_strategy_args:
     ttl: 3600
-  redis_host: "redis" # 对应 docker-compose 中的服务名
+  # This flavor's redis service is named `litellm-redis` (the litellm
+  # substack runs in its own compose project), so the host is NOT the
+  # generic `redis` the standalone/k8s flavors use.
+  redis_host: "litellm-redis" # 对应 docker-compose 中的服务名
   redis_port: 6379
   allowed_fails: 2
   cooldown_time: 60
@@ -41,16 +44,17 @@ router_settings:
 
 litellm_settings:
   drop_params: true # tolerate provider param differences
-  # 开启 Prometheus 监控指标回调
-  success_callbacks: ["prometheus"]
-  failure_callbacks: ["prometheus"]
+  # Prometheus metrics export — unified callbacks list (replaces the
+  # deprecated success_callbacks / failure_callbacks pair).
+  callbacks:
+    - prometheus
   json_logs: true
   request_timeout: 20
   cache: true
   cache_params: # set cache params for redis
     type: redis # type of cache to initialize (options: "local", "redis", "s3", "gcs")
     # Optional - Redis Settings
-    host: "redis" # The host address for the Redis cache. Required if type is "redis".
+    host: "litellm-redis" # The host address for the Redis cache. Required if type is "redis".
     port: 6379 # The port number for the Redis cache. Required if type is "redis".
     namespace: "litellm.caching.caching" # namespace for redis cache
     max_connections: 100

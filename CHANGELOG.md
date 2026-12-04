@@ -79,6 +79,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `latest`/`v0.2.0` tags still carry the old `/api/` paths.
 
 ### Fixed
+- **`make package-dc-distribution` failed outright.** The target copied
+  `common/prometheus.yml`, but that file was deleted in `8543019` (the
+  self-contained-trees refactor) — so the release build for the
+  `dc-distribution` flavor never completed. The flavor now owns its config
+  dir (`docker-compose/distribution/config/`), like the other flavors do.
+- **The `dc-distribution` litellm substack bind-mounted a path that did not
+  exist.** Its compose file mounted `../../../common/litellm-config.yaml`
+  and `../../../common/prometheus.yml`. The `common/` dir lives at the repo
+  root, so from `manifests/litellm/` the correct relative path is
+  `../../config/` — the flavor's own config dir. The old path resolved
+  neither in the source checkout (`docker-compose/common/`) nor in the
+  released tarball (outside the flavor dir entirely), so `docker compose up`
+  would have mounted an empty directory over `/app/config.yaml` and litellm
+  would have started with no config at all.
+- **The `dc-distribution` litellm config pointed redis at a host that does
+  not exist.** `redis_host: "redis"` / cache `host: "redis"` name the
+  *standalone* flavor's service. In the distribution flavor the litellm
+  substack's service is `litellm-redis` (it runs in its own compose
+  project), so litellm logged `Error -2 connecting to redis:6379. Name or
+  service not known` on every startup and its cache/cooldown store was
+  dead. (`DATABASE_URL` in the same compose file correctly said
+  `litellm-postgres` — only redis was missed.)
+- **Prometheus could not scrape litellm in the `dc-distribution` flavor.**
+  Its scrape config carried no bearer token, so litellm answered `/metrics`
+  with 401 and the `litellm-proxy` target stayed DOWN while the stack
+  looked healthy. The flavor now ships `config/prometheus.yml.tmpl` and
+  renders it at install time with `LITELLM_MASTER_KEY`, the same pattern
+  the `dc-standalone` flavor already uses; `verify.sh` now asserts the
+  scrape target is actually UP.
+- **`dc-distribution` never generated `LITELLM_MASTER_KEY`.** Its
+  `.env.example` lists the key as a commented-out reference, and
+  `generate-secrets.sh` only rewrites *uncommented* `KEY=` lines — so the
+  key stayed empty, the litellm container got `LITELLM_MASTER_KEY=` and
+  litellm had no usable master key. `install.sh` now auto-fills the
+  critical secrets (as `dc-standalone`'s does).
+- **The two `dc-distribution` compose projects both bound host port 6379.**
+  The parent stack published `agent-redis` on `127.0.0.1:6379` and the
+  litellm substack published `litellm-redis` on `127.0.0.1:6379` — the
+  second bind always failed with "port is already allocated", so the
+  flavor could not be installed at all. The litellm substack now uses 6380
+  (mirroring how `litellm-postgres` already used 5433 to dodge the
+  parent's 5432).
+- **The `dc-distribution` parent stack pulled images from Docker Hub, not
+  from the mirror the release bundles.** It hardcoded `postgres:16` and
+  `redis:7`, but `origin-images-list.txt` (what `make package-images`
+  builds the offline bundle from) carries `quay.io/vmware-ai/postgres:16`
+  and `quay.io/vmware-ai/redis:7`. An air-gapped install would have found
+  neither image in the bundle and tried to pull from Docker Hub. Both
+  stacks now resolve `${IMAGE_REGISTRY}/${X_IMAGE}`, so the defaults match
+  the canonical list and `IMAGE_REGISTRY` — already documented as the knob
+  to change — actually works.
+- **`dc-distribution`'s postgres healthcheck named a user that does not
+  exist** (`agentplatform-user` vs the actual `agentplatform_user`), so the
+  check could never report ready.
+- **The `dc-distribution` parent containers were not findable by name.**
+  The parent stack set no `container_name`, so compose named them
+  `agent-platform-agent-postgres-1` while `verify.sh` looked for
+  `agent-postgres` — the smoke test reported both parent containers as
+  "not running" on a perfectly healthy install. Both now set an explicit
+  `container_name`.
+- **The `dc-distribution` smoke test raced litellm's first boot.** The
+  backend runs ent migrations on first boot and needs ~30-60 s before it
+  answers, so a cold install reported a false "litellm liveliness"
+  failure. `verify.sh` now polls for it, like `dc-standalone`'s does.
 - **The self-built offline image bundle was looked for under the wrong
   name.** `k8s-standalone`, `k8s-ha` and `dc-distribution` looked for a
   hardcoded `../images/images.tar.gz`, but `make package-images` produces

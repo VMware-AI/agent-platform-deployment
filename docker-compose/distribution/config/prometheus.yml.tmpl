@@ -1,0 +1,22 @@
+global:
+  scrape_interval: 15s   # every 15s
+
+scrape_configs:
+  # Self-scrape so prometheus itself reports up + Go runtime metrics.
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Scrape litellm's /metrics endpoint. Litellm requires Bearer auth matching
+  # its master key (LITELLM_MASTER_KEY in .env). The <LITELLM_API_KEY>
+  # placeholder below is substituted at install time by install.sh.
+  - job_name: "litellm-proxy"
+    authorization:
+      type: Bearer
+      credentials: <LITELLM_API_KEY>
+    static_configs:
+      # Scrape the litellm service. In docker-compose this is the docker DNS
+      # name; in k8s this is the in-cluster Service DNS:
+      # <svc>.<ns>.svc.cluster.local:4000. Override at deploy time if you
+      # change the namespace or service name.
+      - targets: ["litellm:4000"]
