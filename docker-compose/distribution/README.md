@@ -68,3 +68,12 @@ cd dc-distribution
 - For shared/prod use, pin the litellm image **digest** and exclude the
   poisoned 1.82.7 / 1.82.8 releases.
 - Single local instance needs no redis — kept on for parity with multi-node.
+- The two compose projects publish **different** host ports, because both
+  run on the same host: the parent stack uses `5432` (postgres) + `6379`
+  (redis), the litellm substack uses `5433` (postgres) + `6380` (redis) +
+  `4000` (litellm) + `9090` (prometheus).
+- Image refs resolve as `${IMAGE_REGISTRY}/${X_IMAGE}` in **both** stacks,
+  so changing `IMAGE_REGISTRY` in `.env` moves every image to another
+  registry at once. The defaults match `origin-images-list.txt` — the
+  canonical list `make package-images` builds the offline bundle from, so
+  an air-gapped install finds every image it needs in that bundle.

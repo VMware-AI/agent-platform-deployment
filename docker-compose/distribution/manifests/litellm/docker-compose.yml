@@ -3,7 +3,15 @@
 # (which provides agent-postgres + agent-redis for the Go control plane).
 #
 # The shared litellm config + prometheus scrape config are bind-mounted from
-# ../../../common/ (single source of truth across all 4 flavors).
+# ../../config/ — the flavor's own config dir, which holds the single source
+# of truth for this flavor (the Makefile copies it verbatim into the release
+# tarball's config/, so the source tree and the tarball run the same files).
+#
+# The path is relative to THIS compose file's directory (manifests/litellm/):
+#   ../../config/  →  <flavor-root>/config/
+# which resolves the same way in the source checkout
+# (docker-compose/distribution/config/) and in the released tarball
+# (agent-platform-dc-distribution-<v>/config/).
 #
 # Ports: litellm=4000, litellm-pg=5433.
 #
@@ -12,7 +20,7 @@
 #   ./start.sh
 services:
   litellm:
-    image: ${LITELLM_IMAGE:-quay.io/vmware-ai/litellm:v1.89.4}
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${LITELLM_IMAGE:-litellm:v1.89.4}
     container_name: litellm
     depends_on:
       litellm-postgres:
@@ -27,12 +35,12 @@ services:
       DATABASE_URL: postgresql://litellm_user:litellm_password@litellm-postgres:5432/litellm_db
       LITELLM_LOG: "INFO"
     volumes:
-      - ../../../common/litellm-config.yaml:/app/config.yaml:ro
+      - ../../config/litellm-config.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     restart: always
 
   litellm-postgres:
-    image: quay.io/vmware-ai/postgres:16
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${POSTGRES_IMAGE:-postgres:16}
     container_name: litellm-postgres
     environment:
       POSTGRES_DB: litellm_db
@@ -50,10 +58,12 @@ services:
     restart: always
 
   litellm-redis:
-    image: quay.io/vmware-ai/redis:7
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${REDIS_IMAGE:-redis:7}
     container_name: litellm-redis
     ports:
-      - "127.0.0.1:6379:6379"
+      # 6380 host → the parent stack's agent-redis already binds 6379 (same
+      # pattern as litellm-postgres using 5433 to dodge the parent's 5432).
+      - "127.0.0.1:6380:6379"
     volumes:
       - litellm_redis_data:/data
     healthcheck:
@@ -64,12 +74,12 @@ services:
     restart: always
 
   litellm-prometheus:
-    image: quay.io/vmware-ai/prometheus:v3.5.4
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${PROMETHEUS_IMAGE:-prometheus:v3.5.4}
     container_name: litellm-prometheus
     ports:
       - "9090:9090"
     volumes:
-      - ../../../common/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ../../config/prometheus.yml:/etc/prometheus/prometheus.yml
       - litellm_prom_data:/prometheus
     restart: always
     depends_on:

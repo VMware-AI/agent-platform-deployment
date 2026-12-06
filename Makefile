@@ -203,8 +203,8 @@ package-dc-distribution: ## Build dc-distribution self-contained tarball
 	@cp docker-compose/distribution/manifest.yaml   $(RELEASE_DIR_DC_DISTRIBUTION)/manifest.yaml
 	@cp docker-compose/distribution/.env.example   $(RELEASE_DIR_DC_DISTRIBUTION)/.env.example
 	@cp docker-compose/distribution/README.md      $(RELEASE_DIR_DC_DISTRIBUTION)/README.md
-	@cp $(COMMON_CONFIG)/litellm-config.yaml    $(RELEASE_DIR_DC_DISTRIBUTION)/config/
-	@cp $(COMMON_CONFIG)/prometheus.yml         $(RELEASE_DIR_DC_DISTRIBUTION)/config/
+	@cp docker-compose/distribution/config/litellm-config.yaml $(RELEASE_DIR_DC_DISTRIBUTION)/config/
+	@cp docker-compose/distribution/config/prometheus.yml.tmpl $(RELEASE_DIR_DC_DISTRIBUTION)/config/
 	@cp -RL docker-compose/distribution/manifests/. $(RELEASE_DIR_DC_DISTRIBUTION)/manifests/
 	@cp $(COMMON_SCRIPTS)/preflight.sh         $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/
 	@cp $(COMMON_SCRIPTS)/load-images.sh        $(RELEASE_DIR_DC_DISTRIBUTION)/scripts/

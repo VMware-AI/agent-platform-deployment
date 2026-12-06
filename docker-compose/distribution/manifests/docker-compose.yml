@@ -1,7 +1,15 @@
 # Local dev stack: postgres + redis. The backend itself runs via `make run`.
+#
+# Image refs follow the same ${IMAGE_REGISTRY}/${X_IMAGE} pattern as the other
+# flavors, so the defaults match origin-images-list.txt — the canonical list
+# `make package-images` builds the offline bundle from. Hardcoding the Docker
+# Hub refs here would make an air-gapped install fail: the bundle carries
+# quay.io/vmware-ai/postgres:16, not postgres:16, so compose would still try
+# to pull from Docker Hub.
 services:
   agent-postgres:
-    image: postgres:16
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${POSTGRES_IMAGE:-postgres:16}
+    container_name: agent-postgres
     environment:
       POSTGRES_USER: agentplatform_user
       POSTGRES_PASSWORD: agentplatform_passwd
@@ -11,14 +19,15 @@ services:
     volumes:
       - agent_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U agentplatform-user"]
+      test: ["CMD-SHELL", "pg_isready -U agentplatform_user"]
       interval: 3s
       timeout: 3s
       retries: 20
     restart: always
 
   agent-redis:
-    image: redis:7
+    image: ${IMAGE_REGISTRY:-quay.io/vmware-ai}/${REDIS_IMAGE:-redis:7}
+    container_name: agent-redis
     ports:
       - "127.0.0.1:6379:6379"
 
